@@ -1,0 +1,41 @@
+services:
+  voidrss:
+    build:
+      context: .
+      args:
+        VERSION: ${VOIDRSS_VERSION:-dev}
+    image: voidrss:${VOIDRSS_VERSION:-local}
+    container_name: voidrss
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-America/Boise}
+      VOIDRSS_DATA_DIR: /data
+      VOIDRSS_LISTEN_ADDR: :8080
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - datashard-network
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: datashard-network
+      traefik.http.routers.voidrss.rule: Host(`voidrss.datashard.dev`)
+      traefik.http.routers.voidrss.entrypoints: web
+      traefik.http.routers.voidrss.middlewares: voidrss-force-https,voidrss-authelia
+      traefik.http.services.voidrss.loadbalancer.server.port: "8080"
+      traefik.http.middlewares.voidrss-force-https.headers.customRequestHeaders.X-Forwarded-Proto: https
+      traefik.http.middlewares.voidrss-force-https.headers.customRequestHeaders.X-Forwarded-Host: voidrss.datashard.dev
+      traefik.http.middlewares.voidrss-authelia.forwardAuth.address: "http://authelia:9091/api/authz/forward-auth?authelia_url=https%3A%2F%2Fauth.datashard.dev%2F"
+      traefik.http.middlewares.voidrss-authelia.forwardAuth.trustForwardHeader: "true"
+      traefik.http.middlewares.voidrss-authelia.forwardAuth.authResponseHeaders: Remote-User,Remote-Groups,Remote-Email,Remote-Name
+
+networks:
+  datashard-network:
+    external: true

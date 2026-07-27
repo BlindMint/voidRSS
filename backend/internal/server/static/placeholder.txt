@@ -1,0 +1,1 @@
+Frontend assets are generated here by `make build` and by the Docker build.
