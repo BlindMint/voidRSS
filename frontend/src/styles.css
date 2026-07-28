@@ -621,8 +621,92 @@ button {
 }
 
 .tree-row {
-  height: 30px;
+  position: relative;
+  display: flex;
+  gap: 0;
+  align-items: center;
+  min-height: 30px;
   padding-left: calc(var(--depth, 0) * 12px);
+}
+
+.tree-row.has-menu .tree-item {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 4px;
+}
+
+.nav-menu-trigger {
+  display: none;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+  border-radius: 5px;
+  color: var(--faint);
+  font-size: 14px;
+  line-height: 1;
+  background: transparent;
+}
+
+.tree-row.has-menu:hover .nav-menu-trigger,
+.tree-row.has-menu:focus-within .nav-menu-trigger,
+.tree-row.menu-open .nav-menu-trigger {
+  display: grid;
+  place-items: center;
+}
+
+.nav-menu-trigger:hover,
+.nav-menu-trigger[aria-expanded='true'] {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+.nav-row-menu {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% - 2px);
+  right: 2px;
+  display: grid;
+  min-width: 148px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+}
+
+.nav-row-menu button {
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 11px;
+  text-align: left;
+  background: transparent;
+}
+
+.nav-row-menu button:hover {
+  background: var(--surface-muted);
+}
+
+.nav-row-menu button.danger {
+  color: var(--danger);
+}
+
+@media (max-width: 920px) {
+  .nav-menu-trigger {
+    display: grid;
+    place-items: center;
+    opacity: 0.55;
+  }
+
+  .tree-row.has-menu:hover .nav-menu-trigger,
+  .tree-row.menu-open .nav-menu-trigger {
+    opacity: 1;
+  }
 }
 
 .subscription-tree .tree-item {
@@ -2117,15 +2201,20 @@ kbd {
   width: min(560px, 96vw);
 }
 
+.manager-drawer > header {
+  padding: 16px 20px 8px;
+  border-bottom: 0;
+}
+
 .manager-tabs {
   position: sticky;
   z-index: 1;
-  top: 82px;
+  top: 62px;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: center;
-  min-height: 46px;
-  padding: 7px 10px;
+  min-height: 0;
+  padding: 6px 10px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-strong);
 }
@@ -2440,17 +2529,28 @@ kbd {
 
 .manager-heading .primary {
   align-self: flex-start;
+  padding: 6px 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-radius: 6px;
+  color: var(--accent);
   font-size: 11px;
+  font-weight: 600;
+  background: var(--accent-soft);
+}
+
+.manager-heading .primary:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-muted));
 }
 
 .manager-list {
-  padding: 18px 14px !important;
+  padding: 14px 14px 18px !important;
 }
 
 .manager-toolbar {
   position: sticky;
   z-index: 1;
-  top: 126px;
+  top: 108px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 6px;
@@ -2803,12 +2903,24 @@ kbd {
   cursor: pointer;
 }
 
-.typeahead {
+.typeahead,
+.membership-picker {
   display: grid;
   gap: 4px;
 }
 
-.typeahead-results {
+.membership-picker input {
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface-strong);
+}
+
+.typeahead-results,
+.picker-results {
   display: grid;
   max-height: 220px;
   margin: 0;
@@ -2820,7 +2932,8 @@ kbd {
   background: var(--surface-strong);
 }
 
-.typeahead-results li button {
+.typeahead-results li button,
+.picker-results li button {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) auto;
   gap: 8px;
@@ -2837,16 +2950,20 @@ kbd {
 }
 
 .typeahead-results li button:hover,
-.typeahead-results li button:focus-visible {
+.typeahead-results li button:focus-visible,
+.picker-results li button:hover,
+.picker-results li button:focus-visible {
   background: var(--surface-muted);
 }
 
 .feed-folder-typeahead .typeahead-results li button,
-.typeahead-results li button:has(.typeahead-label) {
+.typeahead-results li button:has(.typeahead-label),
+.picker-results li button:has(.typeahead-label) {
   grid-template-columns: 20px minmax(0, 1fr) auto;
 }
 
-.typeahead-results li button:not(:has(.feed-avatar)) {
+.typeahead-results li button:not(:has(.feed-avatar)),
+.picker-results li button:not(:has(.feed-avatar)) {
   grid-template-columns: minmax(0, 1fr) auto;
 }
 
