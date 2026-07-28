@@ -24,6 +24,32 @@ export type Feed = {
   extractionMode: string;
   folderIds: number[];
   unread: number;
+  webFeed?: WebFeedDefinition;
+};
+
+export type WebFeedDefinition = {
+  itemSelector: string;
+  titleSelector: string;
+  linkSelector: string;
+  contentSelector: string;
+  summarySelector: string;
+  dateSelector: string;
+  dateFormat: string;
+  authorSelector: string;
+  thumbnailSelector: string;
+};
+
+export type WebFeedPreview = {
+  title: string;
+  count: number;
+  items: Array<{
+    title: string;
+    url: string;
+    summary: string;
+    author: string;
+    thumbnailUrl: string;
+    publishedAt?: number;
+  }>;
 };
 
 export type Label = {
@@ -36,6 +62,14 @@ export type SourceTag = {
   id: number;
   name: string;
 };
+
+export type SourceTagFacet = {
+  id: number;
+  name: string;
+  count: number;
+};
+
+export type TagMatchMode = 'any' | 'all' | 'none';
 
 export type Article = {
   id: number;

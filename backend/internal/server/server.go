@@ -80,6 +80,7 @@ func (s *Server) apiRoutes(router chi.Router) {
 
 	router.Get("/feeds", s.listFeeds)
 	router.Post("/feeds", s.createFeed)
+	router.Post("/web-feeds/preview", s.previewWebFeed)
 	router.Patch("/feeds/{feedID}", s.patchFeed)
 	router.Delete("/feeds/{feedID}", s.deleteFeed)
 	router.Post("/feeds/{feedID}/refresh", s.refreshFeed)
@@ -96,6 +97,7 @@ func (s *Server) apiRoutes(router chi.Router) {
 	router.Get("/labels", s.listLabels)
 	router.Post("/labels", s.createLabel)
 	router.Delete("/labels/{labelID}", s.deleteLabel)
+	router.Get("/tags", s.listTagFacets)
 
 	router.Put("/settings/{group}", s.putSetting)
 	router.Get("/cleanup/preview", s.cleanupPreview)
@@ -105,6 +107,8 @@ func (s *Server) apiRoutes(router chi.Router) {
 	router.Delete("/background", s.deleteBackground)
 	router.Get("/export/opml", s.exportOPML)
 	router.Post("/import/opml", s.importOPML)
+	router.Get("/export/archive", s.exportArchive)
+	router.Post("/import/archive", s.importArchive)
 }
 
 func (s *Server) frontend() http.Handler {
@@ -297,6 +301,29 @@ func decodeCursor(raw string) (int64, int64, error) {
 func parseQueryInt(request *http.Request, key string) int64 {
 	value, _ := strconv.ParseInt(request.URL.Query().Get(key), 10, 64)
 	return value
+}
+
+// parseQueryIntList accepts repeated keys (tagId=1&tagId=2) and comma-separated values.
+func parseQueryIntList(request *http.Request, key string) []int64 {
+	raw := request.URL.Query()[key]
+	if len(raw) == 0 {
+		return nil
+	}
+	result := make([]int64, 0, len(raw))
+	for _, value := range raw {
+		for _, part := range strings.Split(value, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(part, 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			result = append(result, id)
+		}
+	}
+	return result
 }
 
 func (s *Server) backgroundPaths() (string, string) {

@@ -9,25 +9,38 @@ type Folder struct {
 }
 
 type Feed struct {
-	ID                     int64   `json:"id"`
-	URL                    string  `json:"url"`
-	SelfURL                string  `json:"selfUrl"`
-	SiteURL                string  `json:"siteUrl"`
-	Title                  string  `json:"title"`
-	Description            string  `json:"description"`
-	IconURL                string  `json:"iconUrl"`
-	Enabled                bool    `json:"enabled"`
-	ETag                   string  `json:"-"`
-	LastModified           string  `json:"-"`
-	LastCheckedAt          *int64  `json:"lastCheckedAt,omitempty"`
-	LastSuccessAt          *int64  `json:"lastSuccessAt,omitempty"`
-	NextFetchAt            int64   `json:"nextFetchAt"`
-	ConsecutiveFailures    int     `json:"consecutiveFailures"`
-	LastError              string  `json:"lastError"`
-	RefreshIntervalSeconds int     `json:"refreshIntervalSeconds"`
-	ExtractionMode         string  `json:"extractionMode"`
-	FolderIDs              []int64 `json:"folderIds"`
-	Unread                 int64   `json:"unread"`
+	ID                     int64              `json:"id"`
+	URL                    string             `json:"url"`
+	SelfURL                string             `json:"selfUrl"`
+	SiteURL                string             `json:"siteUrl"`
+	Title                  string             `json:"title"`
+	Description            string             `json:"description"`
+	IconURL                string             `json:"iconUrl"`
+	Enabled                bool               `json:"enabled"`
+	ETag                   string             `json:"-"`
+	LastModified           string             `json:"-"`
+	LastCheckedAt          *int64             `json:"lastCheckedAt,omitempty"`
+	LastSuccessAt          *int64             `json:"lastSuccessAt,omitempty"`
+	NextFetchAt            int64              `json:"nextFetchAt"`
+	ConsecutiveFailures    int                `json:"consecutiveFailures"`
+	LastError              string             `json:"lastError"`
+	RefreshIntervalSeconds int                `json:"refreshIntervalSeconds"`
+	ExtractionMode         string             `json:"extractionMode"`
+	FolderIDs              []int64            `json:"folderIds"`
+	Unread                 int64              `json:"unread"`
+	WebFeed                *WebFeedDefinition `json:"webFeed,omitempty"`
+}
+
+type WebFeedDefinition struct {
+	ItemSelector      string `json:"itemSelector"`
+	TitleSelector     string `json:"titleSelector"`
+	LinkSelector      string `json:"linkSelector"`
+	ContentSelector   string `json:"contentSelector"`
+	SummarySelector   string `json:"summarySelector"`
+	DateSelector      string `json:"dateSelector"`
+	DateFormat        string `json:"dateFormat"`
+	AuthorSelector    string `json:"authorSelector"`
+	ThumbnailSelector string `json:"thumbnailSelector"`
 }
 
 type Label struct {
@@ -39,6 +52,13 @@ type Label struct {
 type SourceTag struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
+}
+
+// SourceTagFacet is a scoped tag with how many articles in the current view use it.
+type SourceTagFacet struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
 }
 
 type Article struct {
@@ -72,12 +92,23 @@ type ArticleQuery struct {
 	FeedID   int64
 	FolderID int64
 	LabelID  int64
-	TagID    int64
+	// TagIDs filters by publisher source tags. TagMode is any|all|none (default any).
+	TagIDs   []int64
+	TagMode  string
 	Search   string
 	Sort     string
 	BeforeAt int64
 	BeforeID int64
 	Limit    int
+}
+
+// TagFacetQuery scopes tag facet counts to the current article view (without tag filters).
+type TagFacetQuery struct {
+	Status   string
+	FeedID   int64
+	FolderID int64
+	LabelID  int64
+	Search   string
 }
 
 type ArticlePage struct {
@@ -103,6 +134,11 @@ type ArticleInput struct {
 	ReadingTimeMinutes int
 	Enclosures         []EnclosureInput
 	SourceTags         []string
+}
+
+type ArchiveArticle struct {
+	FeedURL string
+	Article Article
 }
 
 type EnclosureInput struct {

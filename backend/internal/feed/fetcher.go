@@ -180,6 +180,9 @@ func (f *Fetcher) Extract(ctx context.Context, articleID int64) (store.Article, 
 }
 
 func (f *Fetcher) FetchFeed(ctx context.Context, subscription store.Feed) error {
+	if subscription.WebFeed != nil {
+		return f.fetchWebFeed(ctx, subscription)
+	}
 	started := time.Now()
 	result := store.FeedFetchResult{CheckedAt: started.UnixMilli()}
 	defer func() {

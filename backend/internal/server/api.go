@@ -67,7 +67,8 @@ func (s *Server) listArticles(response http.ResponseWriter, request *http.Reques
 		FeedID:   parseQueryInt(request, "feedId"),
 		FolderID: parseQueryInt(request, "folderId"),
 		LabelID:  parseQueryInt(request, "labelId"),
-		TagID:    parseQueryInt(request, "tagId"),
+		TagIDs:   parseQueryIntList(request, "tagId"),
+		TagMode:  request.URL.Query().Get("tagMode"),
 		Search:   strings.TrimSpace(request.URL.Query().Get("q")),
 		Sort:     request.URL.Query().Get("sort"),
 		BeforeAt: beforeAt,
@@ -185,9 +186,10 @@ func (s *Server) listFeeds(response http.ResponseWriter, request *http.Request) 
 
 func (s *Server) createFeed(response http.ResponseWriter, request *http.Request) {
 	var body struct {
-		URL       string  `json:"url"`
-		Title     string  `json:"title"`
-		FolderIDs []int64 `json:"folderIds"`
+		URL       string                   `json:"url"`
+		Title     string                   `json:"title"`
+		FolderIDs []int64                  `json:"folderIds"`
+		WebFeed   *store.WebFeedDefinition `json:"webFeed"`
 	}
 	if !s.decodeJSON(response, request, &body) {
 		return
@@ -197,7 +199,20 @@ func (s *Server) createFeed(response http.ResponseWriter, request *http.Request)
 		writeError(response, http.StatusBadRequest, "feed URL must be an absolute HTTP or HTTPS URL")
 		return
 	}
-	item, err := s.store.CreateFeed(request.Context(), parsed.String(), body.Title, body.FolderIDs)
+	var item store.Feed
+	if body.WebFeed != nil {
+		if err := s.fetcher.ValidateWebFeedDefinition(*body.WebFeed); err != nil {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
+		item, err = s.store.CreateWebFeed(
+			request.Context(), parsed.String(), body.Title, body.FolderIDs, *body.WebFeed,
+		)
+	} else {
+		item, err = s.store.CreateFeed(
+			request.Context(), parsed.String(), body.Title, body.FolderIDs,
+		)
+	}
 	if err != nil {
 		handleStoreError(response, err)
 		return
@@ -212,25 +227,56 @@ func (s *Server) createFeed(response http.ResponseWriter, request *http.Request)
 	writeJSON(response, http.StatusCreated, item)
 }
 
+func (s *Server) previewWebFeed(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		URL     string                  `json:"url"`
+		WebFeed store.WebFeedDefinition `json:"webFeed"`
+	}
+	if !s.decodeJSON(response, request, &body) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), 45*time.Second)
+	defer cancel()
+	preview, err := s.fetcher.PreviewWebFeed(ctx, body.URL, body.WebFeed)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(response, http.StatusOK, preview)
+}
+
 func (s *Server) patchFeed(response http.ResponseWriter, request *http.Request) {
 	id, ok := s.parseID(response, request, "feedID")
 	if !ok {
 		return
 	}
 	var body struct {
-		Title                  string  `json:"title"`
-		Enabled                bool    `json:"enabled"`
-		RefreshIntervalSeconds int     `json:"refreshIntervalSeconds"`
-		ExtractionMode         string  `json:"extractionMode"`
-		FolderIDs              []int64 `json:"folderIds"`
+		Title                  string                   `json:"title"`
+		Enabled                bool                     `json:"enabled"`
+		RefreshIntervalSeconds int                      `json:"refreshIntervalSeconds"`
+		ExtractionMode         string                   `json:"extractionMode"`
+		FolderIDs              []int64                  `json:"folderIds"`
+		WebFeed                *store.WebFeedDefinition `json:"webFeed"`
 	}
 	if !s.decodeJSON(response, request, &body) {
 		return
+	}
+	if body.WebFeed != nil {
+		if err := s.fetcher.ValidateWebFeedDefinition(*body.WebFeed); err != nil {
+			writeError(response, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if err := s.store.UpdateFeed(request.Context(), id, body.Title, body.Enabled,
 		body.RefreshIntervalSeconds, body.ExtractionMode, body.FolderIDs); err != nil {
 		handleStoreError(response, err)
 		return
+	}
+	if body.WebFeed != nil {
+		if err := s.store.UpdateWebFeedDefinition(request.Context(), id, *body.WebFeed); err != nil {
+			handleStoreError(response, err)
+			return
+		}
 	}
 	item, err := s.store.Feed(request.Context(), id)
 	if err != nil {
@@ -340,6 +386,23 @@ func (s *Server) listLabels(response http.ResponseWriter, request *http.Request)
 		return
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"labels": items})
+}
+
+func (s *Server) listTagFacets(response http.ResponseWriter, request *http.Request) {
+	query := store.TagFacetQuery{
+		Status:   request.URL.Query().Get("status"),
+		FeedID:   parseQueryInt(request, "feedId"),
+		FolderID: parseQueryInt(request, "folderId"),
+		LabelID:  parseQueryInt(request, "labelId"),
+		Search:   strings.TrimSpace(request.URL.Query().Get("q")),
+	}
+	// Starred scope uses status=starred on articles; facets follow the same rule.
+	items, err := s.store.SourceTagFacets(request.Context(), query)
+	if err != nil {
+		handleStoreError(response, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"tags": items})
 }
 
 func (s *Server) createLabel(response http.ResponseWriter, request *http.Request) {

@@ -12,46 +12,8 @@ func (s *Store) ListArticles(ctx context.Context, query ArticleQuery) ([]Article
 	if query.Limit < 1 || query.Limit > 200 {
 		query.Limit = 50
 	}
-	var joins []string
-	var where []string
-	var args []any
-
-	if query.FolderID > 0 {
-		joins = append(joins, "JOIN feed_folders qff ON qff.feed_id=a.feed_id")
-		where = append(where, "qff.folder_id=?")
-		args = append(args, query.FolderID)
-	}
-	if query.LabelID > 0 {
-		joins = append(joins, "JOIN article_labels qal ON qal.article_id=a.id")
-		where = append(where, "qal.label_id=?")
-		args = append(args, query.LabelID)
-	}
-	if query.TagID > 0 {
-		joins = append(joins, "JOIN article_source_tags qast ON qast.article_id=a.id")
-		where = append(where, "qast.tag_id=?")
-		args = append(args, query.TagID)
-	}
-	if query.Search != "" {
-		joins = append(joins, "JOIN articles_fts fts ON fts.rowid=a.id")
-		where = append(where, "articles_fts MATCH ?")
-		args = append(args, query.Search)
-	}
-	if query.FeedID > 0 {
-		where = append(where, "a.feed_id=?")
-		args = append(args, query.FeedID)
-	}
-	switch query.Status {
-	case "unread":
-		where = append(where, "a.read_at IS NULL")
-	case "read":
-		where = append(where, "a.read_at IS NOT NULL")
-	case "starred":
-		where = append(where, "a.starred_at IS NOT NULL")
-	case "archived":
-		where = append(where, "a.archived_at IS NOT NULL")
-	default:
-		where = append(where, "a.archived_at IS NULL")
-	}
+	joins, where, args := articleScopeClauses(query.FeedID, query.FolderID, query.LabelID, query.Status, query.Search)
+	joins, where, args = appendTagFilters(joins, where, args, query.TagIDs, query.TagMode)
 
 	direction := "DESC"
 	cursorCompare := "<"
@@ -102,6 +64,82 @@ func (s *Store) ListArticles(ctx context.Context, query ArticleQuery) ([]Article
 		return nil, err
 	}
 	return result, nil
+}
+
+// articleScopeClauses builds shared feed/folder/label/status/search filters (no tag filters).
+func articleScopeClauses(feedID, folderID, labelID int64, status, search string) (joins, where []string, args []any) {
+	if folderID > 0 {
+		joins = append(joins, "JOIN feed_folders qff ON qff.feed_id=a.feed_id")
+		where = append(where, "qff.folder_id=?")
+		args = append(args, folderID)
+	}
+	if labelID > 0 {
+		joins = append(joins, "JOIN article_labels qal ON qal.article_id=a.id")
+		where = append(where, "qal.label_id=?")
+		args = append(args, labelID)
+	}
+	if search != "" {
+		joins = append(joins, "JOIN articles_fts fts ON fts.rowid=a.id")
+		where = append(where, "articles_fts MATCH ?")
+		args = append(args, search)
+	}
+	if feedID > 0 {
+		where = append(where, "a.feed_id=?")
+		args = append(args, feedID)
+	}
+	switch status {
+	case "unread":
+		where = append(where, "a.read_at IS NULL")
+	case "read":
+		where = append(where, "a.read_at IS NOT NULL")
+	case "starred":
+		where = append(where, "a.starred_at IS NOT NULL")
+	case "archived":
+		where = append(where, "a.archived_at IS NOT NULL")
+	default:
+		where = append(where, "a.archived_at IS NULL")
+	}
+	return joins, where, args
+}
+
+func appendTagFilters(joins, where []string, args []any, tagIDs []int64, mode string) ([]string, []string, []any) {
+	ids := uniqueIDs(tagIDs)
+	if len(ids) == 0 {
+		return joins, where, args
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "all" && mode != "none" {
+		mode = "any"
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+	switch mode {
+	case "all":
+		where = append(where, fmt.Sprintf(`a.id IN (
+			SELECT article_id FROM article_source_tags
+			WHERE tag_id IN (%s)
+			GROUP BY article_id
+			HAVING COUNT(DISTINCT tag_id) = ?
+		)`, placeholders))
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		args = append(args, len(ids))
+	case "none":
+		where = append(where, fmt.Sprintf(`NOT EXISTS (
+			SELECT 1 FROM article_source_tags astx
+			WHERE astx.article_id=a.id AND astx.tag_id IN (%s)
+		)`, placeholders))
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	default: // any
+		joins = append(joins, "JOIN article_source_tags qast ON qast.article_id=a.id")
+		where = append(where, fmt.Sprintf("qast.tag_id IN (%s)", placeholders))
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	return joins, where, args
 }
 
 func scanArticle(row rowScanner) (Article, error) {

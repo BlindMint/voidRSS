@@ -137,6 +137,10 @@ func (s *Store) Feeds(ctx context.Context) ([]Feed, error) {
 		if err != nil {
 			return nil, err
 		}
+		result[i].WebFeed, err = s.webFeedDefinition(ctx, result[i].ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -179,6 +183,9 @@ func (s *Store) Feed(ctx context.Context, id int64) (Feed, error) {
 		return Feed{}, err
 	}
 	item.FolderIDs, err = s.feedFolderIDs(ctx, id)
+	if err == nil {
+		item.WebFeed, err = s.webFeedDefinition(ctx, id)
+	}
 	return item, err
 }
 
@@ -362,6 +369,41 @@ func (s *Store) SourceTags(ctx context.Context) ([]SourceTag, error) {
 	for rows.Next() {
 		var item SourceTag
 		if err := rows.Scan(&item.ID, &item.Name); err != nil {
+			return nil, err
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+// SourceTagFacets returns tags present on articles matching the view scope, with counts.
+// Active tag filters are intentionally ignored so users can still pick additional tags.
+func (s *Store) SourceTagFacets(ctx context.Context, query TagFacetQuery) ([]SourceTagFacet, error) {
+	joins, where, args := articleScopeClauses(query.FeedID, query.FolderID, query.LabelID, query.Status, query.Search)
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = "WHERE " + strings.Join(where, " AND ")
+	}
+	statement := fmt.Sprintf(`
+		SELECT t.id, t.name, COUNT(DISTINCT a.id)
+		FROM articles a
+		JOIN feeds f ON f.id=a.feed_id
+		JOIN article_source_tags ast ON ast.article_id=a.id
+		JOIN source_tags t ON t.id=ast.tag_id
+		%s
+		%s
+		GROUP BY t.id, t.name
+		ORDER BY t.name COLLATE NOCASE
+	`, strings.Join(joins, "\n"), whereSQL)
+	rows, err := s.db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]SourceTagFacet, 0)
+	for rows.Next() {
+		var item SourceTagFacet
+		if err := rows.Scan(&item.ID, &item.Name, &item.Count); err != nil {
 			return nil, err
 		}
 		result = append(result, item)

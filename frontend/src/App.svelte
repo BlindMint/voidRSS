@@ -2,6 +2,14 @@
   import { onMount } from 'svelte';
 
   import { api } from './lib/api';
+  import {
+    UNFOLDERED_ID,
+    buildSubscriptionNavRows,
+    expandForScope,
+    loadExpandedFolderIDs,
+    saveExpandedFolderIDs
+  } from './lib/subscriptionTree';
+  import { buildVisibleTagFacets } from './lib/tagFacets';
   import type {
     Appearance,
     Article,
@@ -10,7 +18,11 @@
     Feed,
     Folder,
     Reading,
-    RefreshOperation
+    RefreshOperation,
+    SourceTagFacet,
+    TagMatchMode,
+    WebFeedDefinition,
+    WebFeedPreview
   } from './lib/types';
 
   type Scope = {
@@ -52,6 +64,17 @@
     protectStarred: true,
     protectLabelled: true
   };
+  const emptyWebFeed: WebFeedDefinition = {
+    itemSelector: '',
+    titleSelector: '',
+    linkSelector: '',
+    contentSelector: '',
+    summarySelector: '',
+    dateSelector: '',
+    dateFormat: '',
+    authorSelector: '',
+    thumbnailSelector: ''
+  };
 
   let data: Bootstrap | null = null;
   let articles: Article[] = [];
@@ -68,16 +91,23 @@
   let sidebarOpen = true;
   let sidebarResizing = false;
   let articleListResizing = false;
+  let sidebarFilter = '';
+  let expandedFolderIDs: number[] = [];
   let mobilePane: 'nav' | 'list' | 'reader' = 'list';
   let mobileLayout = false;
-  let settingsOpen = false;
   let addFeedOpen = false;
-  let managerOpen = false;
-  let managerTab: 'feeds' | 'folders' | 'labels' | 'import' = 'feeds';
+  let moreOpen = false;
+  type MoreTab = 'feeds' | 'folders' | 'labels' | 'data' | 'settings';
+  let moreTab: MoreTab = 'feeds';
+  let addMode: 'feed' | 'web' = 'feed';
   let addURL = '';
   let addTitle = '';
   let addFolderID = 0;
   let addBusy = false;
+  let webFeedDraft: WebFeedDefinition = { ...emptyWebFeed };
+  let webFeedPreview: WebFeedPreview | null = null;
+  let webPreviewBusy = false;
+  let managedWebPreviewFeedID = 0;
   let managerBusy = false;
   let newFolderName = '';
   let newFolderParent = 0;
@@ -95,7 +125,13 @@
   let labelMenuOpen = false;
   let viewOptionsOpen = false;
   let labelFilter = 0;
-  let tagFilter = 0;
+  let tagFilters: number[] = [];
+  let tagMode: TagMatchMode = 'any';
+  let filterPanelOpen = false;
+  let tagFacets: SourceTagFacet[] = [];
+  let tagFacetSearch = '';
+  let tagFacetSort: 'alpha' | 'count' = 'alpha';
+  let loadingTagFacets = false;
   let expandedFeedID = 0;
   let expandedFolderID = 0;
   let feedManagerSearch = '';
@@ -107,8 +143,22 @@
   let unfolderedSearch = '';
   let refreshOperation: RefreshOperation | null = null;
   let refreshTimer: number | undefined;
+  let opmlExportScope:
+    | 'all'
+    | 'enabled'
+    | 'disabled'
+    | 'errors'
+    | 'unfoldered'
+    | 'folder' = 'all';
+  let opmlExportFolderID = 0;
+  let archiveSubscriptions = true;
+  let archiveSaved = true;
+  let archiveLabelled = false;
+  let archiveState = false;
+  let archiveContent = true;
 
   onMount(() => {
+    expandedFolderIDs = loadExpandedFolderIDs();
     const media = window.matchMedia('(max-width: 920px)');
     const updateMobileLayout = () => {
       mobileLayout = media.matches;
@@ -119,6 +169,7 @@
     window.addEventListener('resize', updateArticleListWidth);
     void (async () => {
       await loadBootstrap();
+      ensureScopeVisibleInTree();
       await loadArticles();
       try {
         refreshOperation = await api.activeRefresh();
@@ -135,6 +186,19 @@
   });
 
   $: applyAppearance(appearance);
+
+  $: subscriptionNavRows = buildSubscriptionNavRows(
+    data?.folders ?? [],
+    data?.feeds ?? [],
+    expandedFolderIDs,
+    sidebarFilter
+  );
+
+  $: filteredLabels = (data?.labels ?? []).filter((label) => {
+    const q = sidebarFilter.trim().toLowerCase();
+    if (!q) return true;
+    return label.name.toLowerCase().includes(q);
+  });
 
   async function loadBootstrap() {
     try {
@@ -165,21 +229,27 @@
     }
   }
 
-  async function loadArticles(append = false) {
-    if (append && !nextCursor) return;
-    append ? (loadingMore = true) : (loading = true);
-    error = '';
+  function articleScopeParams() {
     const params = new URLSearchParams({
-      limit: '50',
-      sort,
       status: scope.kind === 'starred' ? 'starred' : status
     });
     if (scope.kind === 'feed' && scope.id) params.set('feedId', String(scope.id));
     if (scope.kind === 'folder' && scope.id) params.set('folderId', String(scope.id));
     if (scope.kind === 'label' && scope.id) params.set('labelId', String(scope.id));
     if (scope.kind !== 'label' && labelFilter) params.set('labelId', String(labelFilter));
-    if (tagFilter) params.set('tagId', String(tagFilter));
     if (search.trim()) params.set('q', search.trim());
+    return params;
+  }
+
+  async function loadArticles(append = false) {
+    if (append && !nextCursor) return;
+    append ? (loadingMore = true) : (loading = true);
+    error = '';
+    const params = articleScopeParams();
+    params.set('limit', '50');
+    params.set('sort', sort);
+    for (const id of tagFilters) params.append('tagId', String(id));
+    if (tagFilters.length && tagMode !== 'any') params.set('tagMode', tagMode);
     if (append) params.set('cursor', nextCursor);
     try {
       const page = await api.articles(params);
@@ -196,11 +266,128 @@
     }
   }
 
+  async function loadTagFacets() {
+    loadingTagFacets = true;
+    try {
+      const result = await api.tagFacets(articleScopeParams());
+      tagFacets = result.tags ?? [];
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      loadingTagFacets = false;
+    }
+  }
+
   async function chooseScope(next: Scope) {
     scope = next;
     selected = null;
+    tagFilters = [];
     mobilePane = 'list';
+    ensureScopeVisibleInTree();
     await loadArticles();
+    if (filterPanelOpen) await loadTagFacets();
+  }
+
+  function ensureScopeVisibleInTree() {
+    if (!data) return;
+    const next = expandForScope(data.folders, data.feeds, scope, expandedFolderIDs);
+    if (
+      next.length !== expandedFolderIDs.length ||
+      next.some((id) => !expandedFolderIDs.includes(id))
+    ) {
+      expandedFolderIDs = next;
+      saveExpandedFolderIDs(expandedFolderIDs);
+    }
+  }
+
+  function toggleFolderExpand(folderId: number) {
+    expandedFolderIDs = expandedFolderIDs.includes(folderId)
+      ? expandedFolderIDs.filter((id) => id !== folderId)
+      : [...expandedFolderIDs, folderId];
+    saveExpandedFolderIDs(expandedFolderIDs);
+  }
+
+  function openMore(tab: MoreTab = 'feeds') {
+    moreTab = tab;
+    moreOpen = true;
+  }
+
+  function closeMore() {
+    moreOpen = false;
+  }
+
+  function moreHeading(): string {
+    switch (moreTab) {
+      case 'feeds':
+        return 'Feeds';
+      case 'folders':
+        return 'Folders';
+      case 'labels':
+        return 'Labels';
+      case 'data':
+        return 'Data';
+      case 'settings':
+        return 'Settings';
+    }
+  }
+
+  /** Single control: first click selects (+ expands); click again toggles expand only. */
+  function activateFolder(folderId: number, name: string) {
+    const isSelected = scope.kind === 'folder' && scope.id === folderId;
+    if (!isSelected) {
+      void chooseScope({ kind: 'folder', id: folderId, title: name });
+      return;
+    }
+    // While filtering, branches are auto-expanded — keep selection only.
+    if (sidebarFilter.trim()) return;
+    toggleFolderExpand(folderId);
+  }
+
+  function activateUnfoldered() {
+    if (sidebarFilter.trim()) return;
+    toggleFolderExpand(UNFOLDERED_ID);
+  }
+
+  function toggleFilterPanel() {
+    filterPanelOpen = !filterPanelOpen;
+    if (filterPanelOpen) void loadTagFacets();
+  }
+
+  function toggleTagFilter(tagID: number) {
+    if (tagFilters.includes(tagID)) {
+      tagFilters = tagFilters.filter((id) => id !== tagID);
+    } else {
+      tagFilters = [...tagFilters, tagID];
+    }
+    void loadArticles();
+  }
+
+  function setTagMode(mode: TagMatchMode) {
+    if (tagMode === mode) return;
+    tagMode = mode;
+    if (tagFilters.length) void loadArticles();
+  }
+
+  function removeTagFilter(tagID: number) {
+    tagFilters = tagFilters.filter((id) => id !== tagID);
+    void loadArticles();
+  }
+
+  // Reactive so sort/search/facet updates always recompute the panel list.
+  $: visibleTags = buildVisibleTagFacets(
+    tagFacets,
+    tagFilters,
+    tagFacetSearch,
+    tagFacetSort,
+    data?.sourceTags ?? []
+  );
+
+  function tagDisplayName(tagID: number) {
+    return (
+      tagFacets.find((tag) => tag.id === tagID)?.name ||
+      data?.sourceTags.find((tag) => tag.id === tagID)?.name ||
+      `Tag ${tagID}`
+    );
   }
 
   async function openArticle(article: Article) {
@@ -325,23 +512,61 @@
 
   async function addFeed() {
     if (!addURL.trim()) return;
+    const creatingWebFeed = addMode === 'web';
     addBusy = true;
     try {
       await api.createFeed({
         url: addURL.trim(),
         title: addTitle.trim() || undefined,
-        folderIds: addFolderID ? [addFolderID] : undefined
+        folderIds: addFolderID ? [addFolderID] : undefined,
+        webFeed: creatingWebFeed ? webFeedDraft : undefined
       });
       addURL = '';
       addTitle = '';
       addFolderID = 0;
+      webFeedDraft = { ...emptyWebFeed };
+      webFeedPreview = null;
+      addMode = 'feed';
       addFeedOpen = false;
-      showToast('Feed added and first refresh started');
+      showToast(
+        creatingWebFeed
+          ? 'Web feed created and first refresh started'
+          : 'Feed added and first refresh started'
+      );
       await loadBootstrap();
     } catch (cause) {
       showToast(message(cause));
     } finally {
       addBusy = false;
+    }
+  }
+
+  async function previewWebFeed() {
+    if (!addURL.trim()) return;
+    webPreviewBusy = true;
+    webFeedPreview = null;
+    try {
+      webFeedPreview = await api.previewWebFeed(addURL.trim(), webFeedDraft);
+      if (!addTitle.trim() && webFeedPreview.title) addTitle = webFeedPreview.title;
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      webPreviewBusy = false;
+    }
+  }
+
+  async function previewManagedWebFeed(feed: Feed) {
+    if (!feed.webFeed) return;
+    managedWebPreviewFeedID = feed.id;
+    try {
+      const preview = await api.previewWebFeed(feed.url, feed.webFeed);
+      showToast(
+        `${preview.count} item${preview.count === 1 ? '' : 's'} matched; selectors are valid`
+      );
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managedWebPreviewFeedID = 0;
     }
   }
 
@@ -403,7 +628,8 @@
         refreshIntervalSeconds:
           patch.refreshIntervalSeconds ?? feed.refreshIntervalSeconds,
         extractionMode: patch.extractionMode ?? feed.extractionMode,
-        folderIds: patch.folderIds ?? feed.folderIds
+        folderIds: patch.folderIds ?? feed.folderIds,
+        webFeed: patch.webFeed
       });
       await loadBootstrap();
       if (!options.quiet) showToast('Feed updated');
@@ -655,6 +881,48 @@
     }
   }
 
+  async function importArchive(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    managerBusy = true;
+    try {
+      const result = await api.importArchive(file);
+      await Promise.all([loadBootstrap(), loadArticles()]);
+      showToast(
+        `Restored ${result.articlesRestored} article records` +
+          (result.subscriptions.imported
+            ? ` and ${result.subscriptions.imported} subscriptions`
+            : '') +
+          (result.skipped ? `; ${result.skipped} skipped` : '')
+      );
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+      input.value = '';
+    }
+  }
+
+  function opmlExportURL() {
+    const params = new URLSearchParams({ scope: opmlExportScope });
+    if (opmlExportScope === 'folder' && opmlExportFolderID) {
+      params.set('folderId', String(opmlExportFolderID));
+    }
+    return `/api/v1/export/opml?${params.toString()}`;
+  }
+
+  function archiveExportURL() {
+    const params = new URLSearchParams({
+      subscriptions: String(archiveSubscriptions),
+      saved: String(archiveSaved),
+      labelled: String(archiveLabelled),
+      state: String(archiveState),
+      content: String(archiveContent)
+    });
+    return `/api/v1/export/archive?${params.toString()}`;
+  }
+
   async function saveAppearance(next: Appearance = appearance) {
     appearance = { ...next };
     sidebarOpen = !appearance.sidebarCollapsed;
@@ -803,25 +1071,36 @@
   function filterByLabel(labelID: number) {
     scope = { kind: 'all', title: 'All articles' };
     labelFilter = labelID;
-    tagFilter = 0;
+    tagFilters = [];
     selected = null;
     mobilePane = 'list';
     void loadArticles();
+    if (filterPanelOpen) void loadTagFacets();
   }
 
   function filterByTag(tagID: number) {
     scope = { kind: 'all', title: 'All articles' };
-    tagFilter = tagID;
+    tagFilters = [tagID];
+    tagMode = 'any';
     labelFilter = 0;
     selected = null;
     mobilePane = 'list';
     void loadArticles();
+    if (filterPanelOpen) void loadTagFacets();
   }
 
   function clearMetadataFilters() {
     labelFilter = 0;
-    tagFilter = 0;
+    tagFilters = [];
+    tagMode = 'any';
     void loadArticles();
+    if (filterPanelOpen) void loadTagFacets();
+  }
+
+  function setLabelFilter(id: number) {
+    labelFilter = labelFilter === id ? 0 : id;
+    void loadArticles();
+    if (filterPanelOpen) void loadTagFacets();
   }
 
   async function saveReading(next: Reading = reading) {
@@ -894,7 +1173,10 @@
 
   function onSearch() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadArticles(), 250);
+    searchTimer = setTimeout(() => {
+      void loadArticles();
+      if (filterPanelOpen) void loadTagFacets();
+    }, 250);
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -914,11 +1196,15 @@
     } else if (event.key === 'b') {
       toggleSidebar();
     } else if (event.key === 'Escape') {
-      settingsOpen = false;
-      managerOpen = false;
+      if (mobileLayout && mobilePane === 'nav') {
+        mobilePane = 'list';
+        return;
+      }
+      moreOpen = false;
       addFeedOpen = false;
       viewOptionsOpen = false;
       labelMenuOpen = false;
+      filterPanelOpen = false;
       mobilePane = 'list';
     }
   }
@@ -1022,10 +1308,23 @@
     <div class="topbar-start">
       <button
         class="icon-button menu-button"
-        aria-label="Toggle navigation"
-        title="Toggle navigation"
+        title={mobileLayout
+          ? 'Toggle navigation'
+          : sidebarOpen
+            ? 'Hide sidebar (b)'
+            : 'Show sidebar (b)'}
+        aria-label={mobileLayout
+          ? 'Toggle navigation'
+          : sidebarOpen
+            ? 'Hide sidebar'
+            : 'Show sidebar'}
+        aria-expanded={mobileLayout ? mobilePane === 'nav' : sidebarOpen}
         on:click={() => {
-          mobilePane = mobilePane === 'nav' ? 'list' : 'nav';
+          if (mobileLayout) {
+            mobilePane = mobilePane === 'nav' ? 'list' : 'nav';
+          } else {
+            toggleSidebar();
+          }
         }}>☰</button
       >
       <button
@@ -1035,19 +1334,6 @@
       >
         <span class="void-mark"></span>
         <strong>VOID</strong><span>RSS</span>
-      </button>
-      <button
-        class="icon-button sidebar-toggle-button"
-        title={sidebarOpen ? 'Hide sidebar (b)' : 'Show sidebar (b)'}
-        aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-        aria-expanded={sidebarOpen}
-        aria-pressed={sidebarOpen}
-        on:click={toggleSidebar}
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
-          <path d="M9 4v16"></path>
-        </svg>
       </button>
     </div>
     <div class="search-wrap">
@@ -1063,29 +1349,21 @@
       {/if}
     </div>
     <div class="top-actions">
-      <button class="icon-button" title="Add feed" aria-label="Add feed" on:click={() => (addFeedOpen = true)}
-        ><svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 5v14M5 12h14"></path>
-        </svg></button
-      >
       <button
-        class="icon-button settings-button"
-        title="Settings"
-        aria-label="Settings"
-        on:click={() => (settingsOpen = true)}
-        ><svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"></path>
-          <path d="M1 14h6M9 8h6M17 16h6"></path>
-        </svg></button
-      >
-      <button
-        class="icon-button"
-        title="Manage feeds and folders"
-        aria-label="Manage feeds and folders"
-        on:click={() => (managerOpen = true)}
-        ><svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M8 6h12M8 12h12M8 18h12"></path>
-          <path d="M4 6h.01M4 12h.01M4 18h.01"></path>
+        class="icon-button more-button"
+        class:active={moreOpen}
+        title="Library & settings"
+        aria-label="Library and settings"
+        aria-expanded={moreOpen}
+        aria-haspopup="dialog"
+        on:click={() => {
+          if (moreOpen) closeMore();
+          else openMore('feeds');
+        }}
+        ><svg viewBox="0 0 24 24" aria-hidden="true" class="more-icon">
+          <circle cx="5" cy="12" r="1.75"></circle>
+          <circle cx="12" cy="12" r="1.75"></circle>
+          <circle cx="19" cy="12" r="1.75"></circle>
         </svg></button
       >
     </div>
@@ -1109,8 +1387,17 @@
     </div>
   {/if}
 
+  {#if mobileLayout && mobilePane === 'nav'}
+    <button
+      type="button"
+      class="mobile-nav-backdrop"
+      aria-label="Close navigation"
+      on:click={() => (mobilePane = 'list')}
+    ></button>
+  {/if}
+
   <aside class="sidebar" aria-label="Subscriptions">
-    <nav>
+    <nav class="sidebar-primary">
       <button
         class:active={scope.kind === 'all'}
         on:click={() => chooseScope({ kind: 'all', title: 'All articles' })}
@@ -1127,64 +1414,136 @@
       </button>
     </nav>
 
-    <div class="section-heading">
-      <span>Folders</span>
-      <button title="Manage folders" aria-label="Manage folders" on:click={() => { managerTab = 'folders'; managerOpen = true; }}>•••</button>
-    </div>
-    <nav class="folder-list">
-      {#each data?.folders ?? [] as folder (folder.id)}
-        <button
-          class:active={scope.kind === 'folder' && scope.id === folder.id}
-          style:--depth={folderDepth(folder.id)}
-          on:click={() => chooseScope({ kind: 'folder', id: folder.id, title: folder.name })}
+    <div class="sidebar-filter">
+      <span aria-hidden="true">⌕</span>
+      <input
+        bind:value={sidebarFilter}
+        placeholder="Filter subscriptions"
+        aria-label="Filter folders and feeds"
+      />
+      {#if sidebarFilter}
+        <button type="button" aria-label="Clear subscription filter" on:click={() => (sidebarFilter = '')}
+          >×</button
         >
-          <span class="folder-glyph">▰</span><span class="truncate">{folder.name}</span>
-          {#if folder.unread}<span class="count">{folder.unread}</span>{/if}
-        </button>
-      {/each}
-    </nav>
-
-    <div class="section-heading">
-      <span>Feeds</span>
-      <button title="Manage feeds" aria-label="Manage feeds" on:click={() => { managerTab = 'feeds'; managerOpen = true; }}>•••</button>
+      {/if}
     </div>
-    <nav class="feed-list">
-      {#each data?.feeds ?? [] as feed (feed.id)}
-        <button
-          class:active={scope.kind === 'feed' && scope.id === feed.id}
-          class:feed-error={feed.consecutiveFailures > 0}
-          title={feed.lastError || feed.title}
-          on:click={() => chooseScope({ kind: 'feed', id: feed.id, title: feed.title })}
-        >
-          <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
-            <span>{feedInitial(feed)}</span>
-            {#if appearance.showFeedIcons && feed.iconUrl}
-              <img src={feedIconURL(feed.id, feed.iconUrl)} alt="" loading="lazy" on:error={hideBrokenImage} />
-            {/if}
-          </span>
-          <span class="truncate">{feed.title}</span>
-          {#if feed.unread}<span class="count">{feed.unread}</span>{/if}
-        </button>
-      {/each}
-    </nav>
 
-    {#if data?.labels.length}
+    <div class="sidebar-scroll">
       <div class="section-heading">
-        <span>Labels</span>
-        <button title="Manage labels" aria-label="Manage labels" on:click={() => { managerTab = 'labels'; managerOpen = true; }}>•••</button>
+        <span>Subscriptions</span>
+        <button
+          title="Library & settings"
+          aria-label="Open library and settings"
+          on:click={() => openMore('feeds')}>•••</button
+        >
       </div>
-      <nav class="label-list">
-        {#each data.labels as label (label.id)}
-          <button
-            class:active={scope.kind === 'label' && scope.id === label.id}
-            on:click={() => chooseScope({ kind: 'label', id: label.id, title: label.name })}
-          >
-            <span class="label-dot" style:background={label.color || 'var(--accent)'}></span>
-            <span class="truncate">{label.name}</span>
-          </button>
+      <nav class="subscription-tree" aria-label="Folders and feeds">
+        {#each subscriptionNavRows as row, index (row.type === 'feed' ? `feed-${row.feed.id}-${index}` : row.type === 'folder' ? `folder-${row.id}` : 'unfoldered')}
+          {#if row.type === 'folder'}
+            <div class="tree-row" style:--depth={row.depth}>
+              <button
+                type="button"
+                class="tree-item tree-folder-item"
+                class:active={scope.kind === 'folder' && scope.id === row.id}
+                aria-expanded={row.expanded}
+                on:click={() => activateFolder(row.id, row.name)}
+              >
+                <span class="tree-chevron-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16">
+                    {#if row.expanded}
+                      <path d="M4 6.5 L8 10.5 L12 6.5" />
+                    {:else}
+                      <path d="M6.5 4 L10.5 8 L6.5 12" />
+                    {/if}
+                  </svg>
+                </span>
+                <span class="truncate">{row.name}</span>
+                {#if row.unread}<span class="count">{row.unread}</span>{/if}
+              </button>
+            </div>
+          {:else if row.type === 'unfoldered'}
+            <div class="tree-row" style:--depth={row.depth}>
+              <button
+                type="button"
+                class="tree-item tree-folder-item"
+                aria-expanded={row.expanded}
+                aria-label={row.expanded ? 'Collapse Unfoldered' : 'Expand Unfoldered'}
+                disabled={Boolean(sidebarFilter.trim())}
+                on:click={activateUnfoldered}
+              >
+                <span class="tree-chevron-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16">
+                    {#if row.expanded}
+                      <path d="M4 6.5 L8 10.5 L12 6.5" />
+                    {:else}
+                      <path d="M6.5 4 L10.5 8 L6.5 12" />
+                    {/if}
+                  </svg>
+                </span>
+                <span class="truncate">Unfoldered</span>
+                <span class="count">{row.count}</span>
+              </button>
+            </div>
+          {:else}
+            <div class="tree-row tree-feed-row" style:--depth={row.depth}>
+              <button
+                type="button"
+                class="tree-item tree-feed-item"
+                class:active={scope.kind === 'feed' && scope.id === row.feed.id}
+                class:feed-error={row.feed.consecutiveFailures > 0}
+                title={row.feed.lastError || row.feed.title}
+                on:click={() =>
+                  chooseScope({
+                    kind: 'feed',
+                    id: row.feed.id,
+                    title: row.feed.title
+                  })}
+              >
+                <span class="feed-avatar" style:--feed-hue={(row.feed.id * 47) % 360}>
+                  <span>{feedInitial(row.feed)}</span>
+                  {#if appearance.showFeedIcons && row.feed.iconUrl}
+                    <img
+                      src={feedIconURL(row.feed.id, row.feed.iconUrl)}
+                      alt=""
+                      loading="lazy"
+                      on:error={hideBrokenImage}
+                    />
+                  {/if}
+                </span>
+                <span class="truncate">{row.feed.title}</span>
+                {#if row.feed.unread}<span class="count">{row.feed.unread}</span>{/if}
+              </button>
+            </div>
+          {/if}
+        {:else}
+          <p class="sidebar-empty">
+            {sidebarFilter.trim() ? 'No matching subscriptions.' : 'No folders or feeds yet.'}
+          </p>
         {/each}
       </nav>
-    {/if}
+
+      {#if filteredLabels.length}
+        <div class="section-heading">
+          <span>Labels</span>
+          <button
+            title="Manage labels"
+            aria-label="Manage labels"
+            on:click={() => openMore('labels')}>•••</button
+          >
+        </div>
+        <nav class="label-list">
+          {#each filteredLabels as label (label.id)}
+            <button
+              class:active={scope.kind === 'label' && scope.id === label.id}
+              on:click={() => chooseScope({ kind: 'label', id: label.id, title: label.name })}
+            >
+              <span class="label-dot" style:background={label.color || 'var(--accent)'}></span>
+              <span class="truncate">{label.name}</span>
+            </button>
+          {/each}
+        </nav>
+      {/if}
+    </div>
 
     <footer>
       <span>{data?.stats.feeds ?? 0} feeds</span>
@@ -1333,52 +1692,66 @@
             class:active={status === filter}
             on:click={() => {
               status = filter;
-              loadArticles();
+              void loadArticles();
+              if (filterPanelOpen) void loadTagFacets();
             }}>{filter}</button
           >
         {/each}
       </div>
-      <select
-        aria-label="Article order"
-        bind:value={sort}
-        on:change={() => loadArticles()}
-      >
-        <option value="newest">Newest</option>
-        <option value="oldest">Oldest</option>
-      </select>
-      <div class="metadata-filter-selects">
-        {#if data?.labels.length}
-          <select
-            aria-label="Filter by label"
-            bind:value={labelFilter}
-            on:change={() => loadArticles()}
-          >
-            <option value={0}>Any label</option>
-            {#each data.labels as label}<option value={label.id}>#{label.name}</option>{/each}
-          </select>
-        {/if}
-        {#if data?.sourceTags.length}
-          <select
-            aria-label="Filter by source tag"
-            bind:value={tagFilter}
-            on:change={() => loadArticles()}
-          >
-            <option value={0}>Any tag</option>
-            {#each data.sourceTags as tag}<option value={tag.id}>{tag.name}</option>{/each}
-          </select>
-        {/if}
+      <div class="filters-end">
+        <button
+          type="button"
+          class="filter-icon-button"
+          title={sort === 'newest' ? 'Newest first — click for oldest' : 'Oldest first — click for newest'}
+          aria-label={sort === 'newest' ? 'Sort newest first' : 'Sort oldest first'}
+          on:click={() => {
+            sort = sort === 'newest' ? 'oldest' : 'newest';
+            void loadArticles();
+          }}
+        >{sort === 'newest' ? '↓' : '↑'}</button>
+        <button
+          type="button"
+          class="filter-icon-button"
+          class:active={filterPanelOpen || tagFilters.length > 0 || labelFilter > 0}
+          title="Filter by tags and labels"
+          aria-label="Open filters"
+          aria-expanded={filterPanelOpen}
+          on:click={toggleFilterPanel}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 6h16M7 12h10M10 18h4"></path>
+          </svg>
+          {#if tagFilters.length || labelFilter}
+            <span class="filter-badge">{tagFilters.length + (labelFilter ? 1 : 0)}</span>
+          {/if}
+        </button>
       </div>
     </div>
 
-    {#if labelFilter || tagFilter}
+    {#if labelFilter || tagFilters.length}
       <div class="active-filters">
-        {#if labelFilter}<button on:click={() => { labelFilter = 0; loadArticles(); }}>#{labelName(labelFilter)} ×</button>{/if}
-        {#if tagFilter}<button on:click={() => { tagFilter = 0; loadArticles(); }}>{data?.sourceTags.find((tag) => tag.id === tagFilter)?.name} ×</button>{/if}
-        {#if labelFilter && tagFilter}<button class="clear-filter" on:click={clearMetadataFilters}>Clear</button>{/if}
+        {#if labelFilter}
+          <button
+            class="user-label-chip"
+            on:click={() => {
+              labelFilter = 0;
+              void loadArticles();
+              if (filterPanelOpen) void loadTagFacets();
+            }}>#{labelName(labelFilter)} ×</button
+          >
+        {/if}
+        {#each tagFilters as tagID}
+          <button on:click={() => removeTagFilter(tagID)}>{tagDisplayName(tagID)} ×</button>
+        {/each}
+        {#if tagFilters.length > 1}
+          <span class="filter-mode-hint">{tagMode === 'any' ? 'any' : tagMode === 'all' ? 'all' : 'none'}</span>
+        {/if}
+        <button class="clear-filter" on:click={clearMetadataFilters}>Clear</button>
       </div>
     {/if}
 
-    <div class="article-list">
+    <div class="article-body" class:filter-open={filterPanelOpen}>
+      <div class="article-list">
       {#if loading}
         {#each Array(7) as _}
           <div class="article-card skeleton"><i></i><b></b><span></span></div>
@@ -1451,6 +1824,115 @@
             {loadingMore ? 'Loading…' : 'Load more'}
           </button>
         {/if}
+      {/if}
+      </div>
+
+      {#if filterPanelOpen}
+        <aside class="article-filter-panel" aria-label="Tag and label filters">
+          <header class="article-filter-header">
+            <strong>Filters</strong>
+            <div>
+              <button
+                type="button"
+                class="text-button"
+                disabled={!tagFilters.length && !labelFilter}
+                on:click={clearMetadataFilters}>Clear</button
+              >
+              <button
+                type="button"
+                class="icon-button"
+                aria-label="Close filters"
+                on:click={() => (filterPanelOpen = false)}>×</button
+              >
+            </div>
+          </header>
+
+          {#if data?.labels.length}
+            <section class="filter-section">
+              <h4>Labels</h4>
+              <div class="filter-option-list">
+                {#each data.labels as label}
+                  <button
+                    type="button"
+                    class="filter-option-row"
+                    class:selected={labelFilter === label.id}
+                    on:click={() => setLabelFilter(label.id)}
+                  >
+                    <span class="label-dot" style:background={label.color || 'var(--accent)'}></span>
+                    <span class="filter-option-name">#{label.name}</span>
+                  </button>
+                {/each}
+              </div>
+            </section>
+          {/if}
+
+          <section class="filter-section">
+            <h4>Tags</h4>
+            <div class="filter-control-row">
+              <span class="filter-control-label">Match</span>
+              <div class="segmented compact-segmented">
+                {#each [
+                  { id: 'any', label: 'Any' },
+                  { id: 'all', label: 'All' },
+                  { id: 'none', label: 'None' }
+                ] as mode}
+                  <button
+                    type="button"
+                    class:active={tagMode === mode.id}
+                    on:click={() => setTagMode(mode.id as TagMatchMode)}>{mode.label}</button
+                  >
+                {/each}
+              </div>
+            </div>
+            <div class="filter-control-row">
+              <span class="filter-control-label">Sort</span>
+              <div class="segmented compact-segmented">
+                <button
+                  type="button"
+                  class:active={tagFacetSort === 'alpha'}
+                  on:click={() => (tagFacetSort = 'alpha')}>A–Z</button
+                >
+                <button
+                  type="button"
+                  class:active={tagFacetSort === 'count'}
+                  on:click={() => (tagFacetSort = 'count')}>Count</button
+                >
+              </div>
+            </div>
+            <input
+              class="filter-tag-search"
+              bind:value={tagFacetSearch}
+              placeholder="Search tags"
+              aria-label="Search tags in this view"
+            />
+            <div class="filter-option-list">
+              {#if loadingTagFacets}
+                <p class="filter-empty">Loading tags…</p>
+              {:else if visibleTags.length === 0}
+                <p class="filter-empty">
+                  {tagFacetSearch.trim()
+                    ? 'No matching tags in this view.'
+                    : 'No tags in this view.'}
+                </p>
+              {:else}
+                {#each visibleTags as tag (tag.id)}
+                  <button
+                    type="button"
+                    class="filter-option-row"
+                    class:selected={tagFilters.includes(tag.id)}
+                    on:click={() => toggleTagFilter(tag.id)}
+                  >
+                    <span class="filter-check" aria-hidden="true"
+                      >{tagFilters.includes(tag.id) ? '✓' : ''}</span
+                    >
+                    <span class="filter-option-name">{tag.name}</span>
+                    <span class="filter-option-count">{tag.count}</span>
+                  </button>
+                {/each}
+              {/if}
+            </div>
+          </section>
+        </aside>
       {/if}
     </div>
   </section>
@@ -1615,16 +2097,108 @@
 
 {#if addFeedOpen}
   <dialog open class="modal-backdrop" on:click|self={() => (addFeedOpen = false)}>
-    <form class="modal" on:submit|preventDefault={addFeed}>
+    <form class:modal-wide={addMode === 'web'} class="modal" on:submit|preventDefault={addFeed}>
       <header><h2>Add a feed</h2><button type="button" on:click={() => (addFeedOpen = false)}>×</button></header>
+      <div class="mode-switch" aria-label="Feed type">
+        <button
+          type="button"
+          class:active={addMode === 'feed'}
+          on:click={() => {
+            addMode = 'feed';
+            webFeedPreview = null;
+          }}>RSS / Atom</button
+        >
+        <button type="button" class:active={addMode === 'web'} on:click={() => (addMode = 'web')}
+          >Web Feed Builder</button
+        >
+      </div>
       <label>
-        Feed or website URL
-        <input type="url" required bind:value={addURL} placeholder="https://example.com/feed.xml" />
+        {addMode === 'web' ? 'Website URL' : 'Feed or website URL'}
+        <input
+          type="url"
+          required
+          bind:value={addURL}
+          placeholder={addMode === 'web'
+            ? 'https://example.com/news'
+            : 'https://example.com/feed.xml'}
+        />
       </label>
       <label>
         Title <span>optional</span>
-        <input bind:value={addTitle} placeholder="Detected from the feed" />
+        <input
+          bind:value={addTitle}
+          placeholder={addMode === 'web' ? 'Detected during preview' : 'Detected from the feed'}
+        />
       </label>
+      {#if addMode === 'web'}
+        <p class="modal-note">
+          Turn a static HTML page into a VoidRSS feed. Selectors run against the downloaded
+          HTML; JavaScript-rendered pages are not supported in this first version.
+        </p>
+        <div class="selector-grid">
+          <label>
+            Repeating item selector
+            <input required bind:value={webFeedDraft.itemSelector} placeholder="article.card" />
+          </label>
+          <label>
+            Title selector
+            <input required bind:value={webFeedDraft.titleSelector} placeholder="h2" />
+          </label>
+          <label>
+            Link selector
+            <input required bind:value={webFeedDraft.linkSelector} placeholder="a.headline" />
+          </label>
+          <label>
+            Content selector <span>optional</span>
+            <input bind:value={webFeedDraft.contentSelector} placeholder=".description" />
+          </label>
+          <label>
+            Summary selector <span>optional</span>
+            <input bind:value={webFeedDraft.summarySelector} placeholder=".dek" />
+          </label>
+          <label>
+            Date selector <span>optional</span>
+            <input bind:value={webFeedDraft.dateSelector} placeholder="time" />
+          </label>
+          <label>
+            Author selector <span>optional</span>
+            <input bind:value={webFeedDraft.authorSelector} placeholder=".byline" />
+          </label>
+          <label>
+            Thumbnail selector <span>optional</span>
+            <input bind:value={webFeedDraft.thumbnailSelector} placeholder="img" />
+          </label>
+          <label>
+            Custom date layout <span>optional</span>
+            <input bind:value={webFeedDraft.dateFormat} placeholder="2006-01-02" />
+          </label>
+        </div>
+        <p class="selector-help">
+          Use <code>:self</code> when the repeating item is itself the title or link element.
+          Link, image, and time attributes are detected automatically.
+        </p>
+        <button
+          type="button"
+          class="preview-button"
+          disabled={webPreviewBusy || !addURL.trim()}
+          on:click={previewWebFeed}
+          >{webPreviewBusy ? 'Testing selectors…' : 'Preview matches'}</button
+        >
+        {#if webFeedPreview}
+          <div class="web-preview">
+            <div>
+              <strong>{webFeedPreview.count} matching items</strong>
+              <small>Showing up to 10</small>
+            </div>
+            {#each webFeedPreview.items as item}
+              <a href={item.url} target="_blank" rel="noopener noreferrer">
+                <strong>{item.title}</strong>
+                <small>{item.author || item.summary || item.url}</small>
+              </a>
+            {/each}
+          </div>
+        {/if}
+      {/if}
       <label>
         Folder
         <select bind:value={addFolderID}>
@@ -1636,34 +2210,41 @@
       </label>
       <footer>
         <button type="button" on:click={() => (addFeedOpen = false)}>Cancel</button>
-        <button class="primary" disabled={addBusy}>{addBusy ? 'Adding…' : 'Add feed'}</button>
+        <button class="primary" disabled={addBusy}
+          >{addBusy
+            ? 'Adding…'
+            : addMode === 'web'
+              ? 'Create web feed'
+              : 'Add feed'}</button
+        >
       </footer>
     </form>
   </dialog>
 {/if}
 
-{#if managerOpen}
-  <div class="drawer-backdrop" role="presentation" on:click={() => (managerOpen = false)}></div>
-  <aside class="settings-drawer manager-drawer" aria-label="Manage subscriptions">
+{#if moreOpen}
+  <div class="drawer-backdrop" role="presentation" on:click={closeMore}></div>
+  <aside class="settings-drawer manager-drawer more-drawer" aria-label="Library and settings">
     <header>
-      <div><p>Library</p><h2>Manage</h2></div>
-      <button on:click={() => (managerOpen = false)} aria-label="Close library manager">×</button>
+      <div><p>More</p><h2>{moreHeading()}</h2></div>
+      <button on:click={closeMore} aria-label="Close">×</button>
     </header>
-    <nav class="manager-tabs" aria-label="Management sections">
+    <nav class="manager-tabs more-tabs" aria-label="More sections">
       {#each [
         { id: 'feeds', label: 'Feeds' },
         { id: 'folders', label: 'Folders' },
         { id: 'labels', label: 'Labels' },
-        { id: 'import', label: 'Import' }
+        { id: 'data', label: 'Data' },
+        { id: 'settings', label: 'Settings' }
       ] as tab}
         <button
-          class:active={managerTab === tab.id}
-          on:click={() => (managerTab = tab.id as typeof managerTab)}>{tab.label}</button
+          class:active={moreTab === tab.id}
+          on:click={() => (moreTab = tab.id as MoreTab)}>{tab.label}</button
         >
       {/each}
     </nav>
 
-    {#if managerTab === 'feeds'}
+    {#if moreTab === 'feeds'}
       <section class="manager-list">
         <div class="manager-heading">
           <div>
@@ -1730,7 +2311,7 @@
               <small
                 >{feed.consecutiveFailures
                   ? feed.lastError || 'Fetch error'
-                  : feed.url}</small
+                  : feed.url}{feed.webFeed ? ' · Web feed' : ''}</small
               >
             </div>
             <button
@@ -1751,7 +2332,7 @@
             >
           </div>
           {#if expandedFeedID === feed.id}
-            <div class="manage-editor">
+            <div class="manage-editor feed-editor">
               <label
                 >Title
                 <input
@@ -1778,6 +2359,65 @@
                   <option value="never">Never</option>
                 </select>
               </label>
+              {#if feed.webFeed}
+                <div class="web-feed-editor">
+                  <div>
+                    <strong>Web Feed Builder</strong>
+                    <small>CSS selectors used when this page refreshes</small>
+                  </div>
+                  <label>
+                    Item
+                    <input bind:value={feed.webFeed.itemSelector} />
+                  </label>
+                  <label>
+                    Title
+                    <input bind:value={feed.webFeed.titleSelector} />
+                  </label>
+                  <label>
+                    Link
+                    <input bind:value={feed.webFeed.linkSelector} />
+                  </label>
+                  <label>
+                    Content
+                    <input bind:value={feed.webFeed.contentSelector} />
+                  </label>
+                  <label>
+                    Summary
+                    <input bind:value={feed.webFeed.summarySelector} />
+                  </label>
+                  <label>
+                    Date
+                    <input bind:value={feed.webFeed.dateSelector} />
+                  </label>
+                  <label>
+                    Date layout
+                    <input bind:value={feed.webFeed.dateFormat} />
+                  </label>
+                  <label>
+                    Author
+                    <input bind:value={feed.webFeed.authorSelector} />
+                  </label>
+                  <label>
+                    Thumbnail
+                    <input bind:value={feed.webFeed.thumbnailSelector} />
+                  </label>
+                  <div class="web-feed-editor-actions">
+                    <button
+                      type="button"
+                      disabled={managedWebPreviewFeedID === feed.id}
+                      on:click={() => previewManagedWebFeed(feed)}
+                      >{managedWebPreviewFeedID === feed.id ? 'Testing…' : 'Test selectors'}</button
+                    >
+                    <button
+                      type="button"
+                      class="primary"
+                      disabled={managerBusy}
+                      on:click={() => updateFeed(feed, { webFeed: feed.webFeed })}
+                      >Save selectors</button
+                    >
+                  </div>
+                </div>
+              {/if}
               <div class="membership-panel">
                 <div class="membership-panel-heading">
                   <span>Folders</span>
@@ -1785,7 +2425,7 @@
                     type="button"
                     class="text-button"
                     on:click={() => {
-                      managerTab = 'folders';
+                      moreTab = 'folders';
                     }}>Manage folders</button
                   >
                 </div>
@@ -1849,7 +2489,7 @@
           <p class="manager-empty">No feeds match this search or filter.</p>
         {/each}
       </section>
-    {:else if managerTab === 'folders'}
+    {:else if moreTab === 'folders'}
       <section class="manager-list">
         <div class="manager-heading">
           <div>
@@ -2123,7 +2763,7 @@
           {/if}
         {/each}
       </section>
-    {:else if managerTab === 'labels'}
+    {:else if moreTab === 'labels'}
       <section class="manager-list">
         <div class="manager-heading">
           <div>
@@ -2163,155 +2803,370 @@
           <p class="manager-empty">No labels yet.</p>
         {/each}
       </section>
+    {:else if moreTab === 'data'}
+      <section class="import-panel transfer-panel">
+        <div class="transfer-heading">
+          <h3>Data</h3>
+          <p>Import and export subscriptions or a restorable VoidRSS archive.</p>
+        </div>
+
+        <div class="transfer-card">
+          <div>
+            <h4>Subscriptions (OPML)</h4>
+            <p>
+              Compatible with FreshRSS, Miniflux, and most RSS readers. Imported feeds keep
+              existing articles and gain folder memberships.
+            </p>
+          </div>
+          <label class="file-button import-button">
+            <span>{managerBusy ? 'Importing…' : 'Import OPML file'}</span>
+            <input
+              type="file"
+              accept=".opml,.xml,text/xml,application/xml"
+              disabled={managerBusy}
+              on:change={importOPML}
+            />
+          </label>
+          <div class="export-options">
+            <label>
+              Export scope
+              <select bind:value={opmlExportScope}>
+                <option value="all">All feeds</option>
+                <option value="enabled">Enabled feeds</option>
+                <option value="disabled">Disabled feeds</option>
+                <option value="errors">Feeds with errors</option>
+                <option value="unfoldered">Unfoldered feeds</option>
+                <option value="folder">A folder and child folders</option>
+              </select>
+            </label>
+            {#if opmlExportScope === 'folder'}
+              <label>
+                Folder
+                <select bind:value={opmlExportFolderID}>
+                  <option value={0}>Choose a folder</option>
+                  {#each data?.folders ?? [] as folder}
+                    <option value={folder.id}
+                      >{'—'.repeat(folderDepth(folder.id))} {folder.name}</option
+                    >
+                  {/each}
+                </select>
+              </label>
+            {/if}
+          </div>
+          <a
+            class="export-button"
+            class:is-disabled={opmlExportScope === 'folder' && !opmlExportFolderID}
+            aria-disabled={opmlExportScope === 'folder' && !opmlExportFolderID}
+            href={opmlExportURL()}
+            on:click={(event) => {
+              if (opmlExportScope === 'folder' && !opmlExportFolderID) {
+                event.preventDefault();
+              }
+            }}>Export OPML</a
+          >
+          <p class="muted">
+            Folder exports include every child folder recursively. OPML carries subscriptions
+            and folders, but not article state or Web Feed Builder selectors.
+          </p>
+        </div>
+
+        <div class="transfer-card">
+          <div>
+            <h4>VoidRSS archive</h4>
+            <p>
+              A ZIP format for restoring VoidRSS-specific data. It includes a versioned
+              manifest and validates contents before import.
+            </p>
+          </div>
+          <div class="archive-options">
+            <label><input type="checkbox" bind:checked={archiveSubscriptions} /> Subscriptions</label>
+            <label><input type="checkbox" bind:checked={archiveSaved} /> Saved articles</label>
+            <label><input type="checkbox" bind:checked={archiveLabelled} /> Labelled articles</label>
+            <label><input type="checkbox" bind:checked={archiveState} /> Read and archived state</label>
+            <label><input type="checkbox" bind:checked={archiveContent} /> Stored article content</label>
+          </div>
+          <a class="export-button" href={archiveExportURL()}>Export VoidRSS archive</a>
+          <label class="file-button import-button">
+            <span>{managerBusy ? 'Restoring…' : 'Import VoidRSS archive'}</span>
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              disabled={managerBusy}
+              on:change={importArchive}
+            />
+          </label>
+          <p class="muted">
+            Saved means articles you marked with the save control. When content is selected,
+            missing saved or labelled articles can be recreated instead of waiting for a feed
+            refresh.
+          </p>
+        </div>
+      </section>
     {:else}
-      <section class="import-panel">
-        <h3>Import and export</h3>
-        <p>
-          Bring subscriptions from FreshRSS or another reader using an OPML file. Existing
-          feeds keep their articles and gain any imported folder memberships.
-        </p>
-        <label class="file-button import-button">
-          <span>{managerBusy ? 'Importing…' : 'Choose OPML file'}</span>
-          <input
-            type="file"
-            accept=".opml,.xml,text/xml,application/xml"
-            disabled={managerBusy}
-            on:change={importOPML}
-          />
-        </label>
-        <a class="export-button" href="/api/v1/export/opml">Export subscriptions as OPML</a>
-        <p class="muted">
-          Saved and labelled article-state import is planned separately because OPML contains
-          subscriptions only.
-        </p>
+      <section class="more-settings">
+        <section>
+          <h3>Appearance</h3>
+          <div class="settings-pair-grid">
+            <label class="settings-field"
+              ><span>Theme</span>
+              <select
+                value={appearance.theme}
+                on:change={(event) =>
+                  saveAppearance({
+                    ...appearance,
+                    theme: (event.currentTarget as HTMLSelectElement).value as Appearance['theme']
+                  })}
+              >
+                <option value="system">System</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
+            <label class="settings-field"
+              ><span>Density</span>
+              <select
+                value={appearance.density}
+                on:change={(event) =>
+                  saveAppearance({
+                    ...appearance,
+                    density: (event.currentTarget as HTMLSelectElement)
+                      .value as Appearance['density']
+                  })}
+              >
+                <option value="comfortable">Comfortable</option>
+                <option value="compact">Compact</option>
+              </select>
+            </label>
+            <label class="settings-field"
+              ><span>Interface font</span>
+              <select
+                value={appearance.uiFont}
+                on:change={(event) =>
+                  saveAppearance({
+                    ...appearance,
+                    uiFont: (event.currentTarget as HTMLSelectElement)
+                      .value as Appearance['uiFont']
+                  })}
+              >
+                <option value="system">Inter</option>
+                <option value="humanist">Source Sans</option>
+                <option value="mono">Source Code</option>
+              </select>
+            </label>
+            <label class="settings-field"
+              ><span>Reading font</span>
+              <select
+                value={appearance.readerFont}
+                on:change={(event) =>
+                  saveAppearance({
+                    ...appearance,
+                    readerFont: (event.currentTarget as HTMLSelectElement)
+                      .value as Appearance['readerFont']
+                  })}
+              >
+                <option value="spectral">Spectral</option>
+                <option value="source-serif">Source Serif</option>
+                <option value="sans">Inter</option>
+                <option value="mono">Source Code</option>
+              </select>
+            </label>
+            <label class="settings-field"
+              ><span>Feed icons</span>
+              <select
+                value={appearance.showFeedIcons ? 'show' : 'hide'}
+                on:change={(event) =>
+                  saveAppearance({
+                    ...appearance,
+                    showFeedIcons: (event.currentTarget as HTMLSelectElement).value === 'show'
+                  })}
+              >
+                <option value="show">Show</option>
+                <option value="hide">Hide</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="settings-slider-field">
+            <div class="settings-slider-head">
+              <span>Sidebar width</span>
+              <output>{appearance.sidebarWidth}px</output>
+              <button
+                type="button"
+                class="settings-text-action"
+                on:click={() =>
+                  saveAppearance({
+                    ...appearance,
+                    sidebarWidth: 224,
+                    sidebarCollapsed: false
+                  })}>Reset</button
+              >
+            </div>
+            <input
+              type="range"
+              min="176"
+              max="380"
+              value={appearance.sidebarWidth}
+              on:change={(event) =>
+                saveAppearance({
+                  ...appearance,
+                  sidebarWidth: +(event.currentTarget as HTMLInputElement).value
+                })}
+            />
+          </div>
+          <div class="settings-slider-field">
+            <div class="settings-slider-head">
+              <span>Text size</span>
+              <output>{appearance.fontSize}px</output>
+            </div>
+            <input
+              type="range"
+              min="15"
+              max="24"
+              value={appearance.fontSize}
+              on:change={(event) =>
+                saveAppearance({
+                  ...appearance,
+                  fontSize: +(event.currentTarget as HTMLInputElement).value
+                })}
+            />
+          </div>
+
+          <div class="settings-field settings-field-actions">
+            <span>Custom background</span>
+            <div class="settings-actions">
+              <label class="settings-file-action">
+                <span>Choose image</span>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/gif,image/webp"
+                  on:change={uploadBackground}
+                />
+              </label>
+              {#if appearance.background}
+                <button type="button" class="settings-text-action danger" on:click={removeBackground}
+                  >Remove</button
+                >
+              {/if}
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <h3>Reading</h3>
+          <div class="settings-pair-grid">
+            <label class="settings-field"
+              ><span>Mark articles read</span>
+              <select
+                value={reading.markRead}
+                on:change={(event) =>
+                  saveReading({
+                    ...reading,
+                    markRead: (event.currentTarget as HTMLSelectElement)
+                      .value as Reading['markRead']
+                  })}
+              >
+                <option value="open">When opened</option>
+                <option value="manual">Manually</option>
+              </select>
+            </label>
+            <label class="settings-field"
+              ><span>Layout</span>
+              <select
+                bind:value={view}
+                on:change={() => saveReading({ ...reading, defaultView: view })}
+              >
+                <option value="split">Split view</option>
+                <option value="list">List only</option>
+                <option value="reader">Reader only</option>
+              </select>
+            </label>
+            <label class="settings-field settings-field-span"
+              ><span>Reader extraction</span>
+              <select
+                value={reading.extractionMode}
+                on:change={(event) =>
+                  saveReading({
+                    ...reading,
+                    extractionMode: (event.currentTarget as HTMLSelectElement)
+                      .value as Reading['extractionMode']
+                  })}
+              >
+                <option value="smart">Smart when opened</option>
+                <option value="manual">Only when requested</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section>
+          <div class="settings-section-row">
+            <h3>Storage</h3>
+            <button type="button" class="settings-text-action" on:click={previewCleanup}
+              >Preview</button
+            >
+          </div>
+          <p class="muted settings-help">
+            Cleanup is advisory until explicitly enabled. Unread, saved, and labelled articles are
+            protected by default.
+          </p>
+          <div class="settings-stack">
+            <label class="settings-field settings-check"
+              ><span>Enable cleanup</span>
+              <input type="checkbox" bind:checked={cleanup.enabled} />
+            </label>
+            <label class="settings-field"
+              ><span>Maximum age</span>
+              <span class="settings-inline-control">
+                <input type="number" min="1" max="3650" bind:value={cleanup.maxAgeDays} />
+                <em>days</em>
+              </span>
+            </label>
+            <label class="settings-field"
+              ><span>Maximum per feed</span>
+              <input
+                type="number"
+                min="1"
+                max="100000"
+                bind:value={cleanup.maxArticlesPerFeed}
+              />
+            </label>
+            <label class="settings-field settings-check"
+              ><span>Protect unread</span>
+              <input type="checkbox" bind:checked={cleanup.protectUnread} />
+            </label>
+            <label class="settings-field settings-check"
+              ><span>Protect saved</span>
+              <input type="checkbox" bind:checked={cleanup.protectStarred} />
+            </label>
+            <label class="settings-field settings-check"
+              ><span>Protect labelled</span>
+              <input type="checkbox" bind:checked={cleanup.protectLabelled} />
+            </label>
+          </div>
+          <div class="settings-actions settings-actions-row">
+            <button type="button" class="settings-button" on:click={saveCleanup}>Save policy</button>
+          </div>
+          {#if cleanupPreview}
+            <div class="settings-summary">
+              <strong>{cleanupPreview.candidateArticles} candidates</strong>
+              <span>About {formatBytes(cleanupPreview.estimatedBytes)}</span>
+              <span>{cleanupPreview.enabled ? 'Cleanup is enabled' : 'Cleanup is disabled'}</span>
+            </div>
+            {#if cleanup.enabled && cleanupPreview.candidateArticles}
+              <div class="settings-actions settings-actions-row">
+                <button type="button" class="settings-button danger" on:click={runCleanup}
+                  >Delete previewed candidates</button
+                >
+              </div>
+            {/if}
+          {/if}
+        </section>
+
+        <footer class="more-settings-footer">
+          <span>Version {data?.version ?? 'dev'}</span>
+        </footer>
       </section>
     {/if}
-  </aside>
-{/if}
-
-{#if settingsOpen}
-  <div class="drawer-backdrop" role="presentation" on:click={() => (settingsOpen = false)}></div>
-  <aside class="settings-drawer" aria-label="Settings">
-    <header><div><p>VoidRSS</p><h2>Settings</h2></div><button on:click={() => (settingsOpen = false)}>×</button></header>
-    <section>
-      <h3>Appearance</h3>
-      <label>Theme
-        <select
-          value={appearance.theme}
-          on:change={(event) => saveAppearance({ ...appearance, theme: (event.currentTarget as HTMLSelectElement).value as Appearance['theme'] })}
-        >
-          <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-        </select>
-      </label>
-      <label>Density
-        <select
-          value={appearance.density}
-          on:change={(event) => saveAppearance({ ...appearance, density: (event.currentTarget as HTMLSelectElement).value as Appearance['density'] })}
-        >
-          <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
-        </select>
-      </label>
-      <label>Interface font
-        <select
-          value={appearance.uiFont}
-          on:change={(event) => saveAppearance({ ...appearance, uiFont: (event.currentTarget as HTMLSelectElement).value as Appearance['uiFont'] })}
-        >
-          <option value="system">Inter</option><option value="humanist">Source Sans</option><option value="mono">Source Code</option>
-        </select>
-      </label>
-      <label>Reading font
-        <select
-          value={appearance.readerFont}
-          on:change={(event) => saveAppearance({ ...appearance, readerFont: (event.currentTarget as HTMLSelectElement).value as Appearance['readerFont'] })}
-        >
-          <option value="spectral">Spectral</option><option value="source-serif">Source Serif</option><option value="sans">Inter</option><option value="mono">Source Code</option>
-        </select>
-      </label>
-      <label>Feed icons
-        <select
-          value={appearance.showFeedIcons ? 'show' : 'hide'}
-          on:change={(event) => saveAppearance({ ...appearance, showFeedIcons: (event.currentTarget as HTMLSelectElement).value === 'show' })}
-        >
-          <option value="show">Show</option><option value="hide">Hide</option>
-        </select>
-      </label>
-      <label>Sidebar width <output>{appearance.sidebarWidth}px</output>
-        <input
-          type="range"
-          min="176"
-          max="380"
-          value={appearance.sidebarWidth}
-          on:change={(event) => saveAppearance({ ...appearance, sidebarWidth: +(event.currentTarget as HTMLInputElement).value })}
-        />
-      </label>
-      <button
-        class="save-policy"
-        on:click={() => saveAppearance({ ...appearance, sidebarWidth: 224, sidebarCollapsed: false })}
-      >Reset sidebar</button>
-      <label>Text size <output>{appearance.fontSize}px</output>
-        <input type="range" min="15" max="24" value={appearance.fontSize} on:change={(event) => saveAppearance({ ...appearance, fontSize: +(event.currentTarget as HTMLInputElement).value })} />
-      </label>
-      <label class="file-button">Custom background
-        <span>Choose image</span><input type="file" accept="image/jpeg,image/png,image/gif,image/webp" on:change={uploadBackground} />
-      </label>
-      {#if appearance.background}<button class="text-danger" on:click={removeBackground}>Remove background</button>{/if}
-    </section>
-    <section>
-      <h3>Reading</h3>
-      <label>Mark articles read
-        <select
-          value={reading.markRead}
-          on:change={(event) => saveReading({ ...reading, markRead: (event.currentTarget as HTMLSelectElement).value as Reading['markRead'] })}
-        >
-          <option value="open">When opened</option><option value="manual">Manually</option>
-        </select>
-      </label>
-      <label>Layout
-        <select bind:value={view} on:change={() => saveReading({ ...reading, defaultView: view })}>
-          <option value="split">Split view</option><option value="list">List only</option><option value="reader">Reader only</option>
-        </select>
-      </label>
-      <label>Reader extraction
-        <select
-          value={reading.extractionMode}
-          on:change={(event) => saveReading({ ...reading, extractionMode: (event.currentTarget as HTMLSelectElement).value as Reading['extractionMode'] })}
-        >
-          <option value="smart">Smart when opened</option>
-          <option value="manual">Only when requested</option>
-        </select>
-      </label>
-    </section>
-    <section>
-      <div class="settings-section-row"><h3>Storage</h3><button on:click={previewCleanup}>Preview</button></div>
-      <p class="muted">Cleanup is advisory until explicitly enabled. Unread, saved, and labelled articles are protected by default.</p>
-      <div class="cleanup-settings">
-        <label>Enable cleanup <input type="checkbox" bind:checked={cleanup.enabled} /></label>
-        <label>Maximum age
-          <span><input type="number" min="1" max="3650" bind:value={cleanup.maxAgeDays} /> days</span>
-        </label>
-        <label>Maximum per feed
-          <input type="number" min="1" max="100000" bind:value={cleanup.maxArticlesPerFeed} />
-        </label>
-        <label>Protect unread <input type="checkbox" bind:checked={cleanup.protectUnread} /></label>
-        <label>Protect saved <input type="checkbox" bind:checked={cleanup.protectStarred} /></label>
-        <label>Protect labelled <input type="checkbox" bind:checked={cleanup.protectLabelled} /></label>
-      </div>
-      <button class="save-policy" on:click={saveCleanup}>Save policy</button>
-      {#if cleanupPreview}
-        <div class="cleanup-card">
-          <strong>{cleanupPreview.candidateArticles} candidates</strong>
-          <span>About {formatBytes(cleanupPreview.estimatedBytes)}</span>
-          <small>{cleanupPreview.enabled ? 'Cleanup is enabled' : 'Cleanup is disabled'}</small>
-        </div>
-        {#if cleanup.enabled && cleanupPreview.candidateArticles}
-          <button class="run-cleanup" on:click={runCleanup}>Delete previewed candidates</button>
-        {/if}
-      {/if}
-    </section>
-    <footer>
-      <a href="/api/v1/export/opml">Export OPML</a>
-      <span>Version {data?.version ?? 'dev'}</span>
-    </footer>
   </aside>
 {/if}
 

@@ -97,13 +97,74 @@ func TestSourceTagsAreNormalizedAndFilterable(t *testing.T) {
 	if len(tags) != 2 {
 		t.Fatalf("expected two normalized tags, got %#v", tags)
 	}
-	items, err := repository.ListArticles(ctx, ArticleQuery{TagID: tags[0].ID, Limit: 50})
+	items, err := repository.ListArticles(ctx, ArticleQuery{TagIDs: []int64{tags[0].ID}, Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 1 || len(items[0].SourceTags) != 2 ||
 		len(items[0].LabelIDs) != 1 || items[0].FeedIconURL != "" {
 		t.Fatalf("article metadata was not hydrated: %#v", items)
+	}
+
+	// Second article shares one tag for multi-mode checks.
+	_, err = repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: subscription.ID, ExternalID: "tagged-2", Title: "Second",
+		SortAt: 11, FetchedAt: 11, ContentHash: "tagged-2",
+		SourceTags: []string{"Technology"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var techID, longReadID int64
+	for _, tag := range tags {
+		switch tag.Name {
+		case "Technology":
+			techID = tag.ID
+		case "Long Read":
+			longReadID = tag.ID
+		}
+	}
+	anyItems, err := repository.ListArticles(ctx, ArticleQuery{
+		TagIDs: []int64{techID, longReadID}, TagMode: "any", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anyItems) != 2 {
+		t.Fatalf("any mode expected 2 articles, got %d", len(anyItems))
+	}
+	allItems, err := repository.ListArticles(ctx, ArticleQuery{
+		TagIDs: []int64{techID, longReadID}, TagMode: "all", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allItems) != 1 {
+		t.Fatalf("all mode expected 1 article, got %d", len(allItems))
+	}
+	noneItems, err := repository.ListArticles(ctx, ArticleQuery{
+		TagIDs: []int64{longReadID}, TagMode: "none", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(noneItems) != 1 || noneItems[0].Title != "Second" {
+		t.Fatalf("none mode unexpected result: %#v", noneItems)
+	}
+	facets, err := repository.SourceTagFacets(ctx, TagFacetQuery{FeedID: subscription.ID, Status: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facets) != 2 {
+		t.Fatalf("expected 2 scoped facets, got %#v", facets)
+	}
+	for _, facet := range facets {
+		if facet.Name == "Technology" && facet.Count != 2 {
+			t.Fatalf("technology count want 2 got %d", facet.Count)
+		}
+		if facet.Name == "Long Read" && facet.Count != 1 {
+			t.Fatalf("long read count want 1 got %d", facet.Count)
+		}
 	}
 }
 
@@ -222,5 +283,54 @@ func TestUpsertPreservesArticleState(t *testing.T) {
 	}
 	if article.StarredAt == nil || article.Title != "Updated" {
 		t.Fatalf("state or update lost: %#v", article)
+	}
+}
+
+func TestWebFeedAndArchiveStateRoundTrip(t *testing.T) {
+	t.Parallel()
+	repository, err := Open(filepath.Join(t.TempDir(), "voidrss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repository.Close() })
+	ctx := context.Background()
+	definition := WebFeedDefinition{
+		ItemSelector: "article", TitleSelector: "h2", LinkSelector: "a",
+		ContentSelector: ".body",
+	}
+	subscription, err := repository.CreateWebFeed(
+		ctx, "https://example.com/news", "News", nil, definition,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subscription.WebFeed == nil ||
+		subscription.WebFeed.ItemSelector != definition.ItemSelector {
+		t.Fatalf("web feed definition was not hydrated: %#v", subscription)
+	}
+	upsert, err := repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: subscription.ID, ExternalID: "one", URL: "https://example.com/one",
+		Title: "One", SortAt: 10, FetchedAt: 10, ContentHash: "one",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, err := repository.EnsureLabel(ctx, "Keep", "#abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt, starredAt := int64(20), int64(30)
+	if err := repository.RestoreArticleState(
+		ctx, upsert.ID, &readAt, &starredAt, nil, []int64{label.ID},
+	); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := repository.ArticlesForArchive(ctx, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exported) != 1 || exported[0].Article.StarredAt == nil ||
+		len(exported[0].Article.LabelIDs) != 1 {
+		t.Fatalf("archive state was not selected: %#v", exported)
 	}
 }

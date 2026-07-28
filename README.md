@@ -9,11 +9,12 @@ one container with one persistent `/data` volume.
 VoidRSS is an early, runnable alpha. The current vertical slice includes RSS,
 Atom, and JSON Feed ingestion; website feed discovery; nested folders; labels;
 full-text search; conditional and scheduled refresh; article state; OPML
-import/export; on-demand readability extraction; recent-content offline caching;
-cleanup previews; appearance controls; and a responsive reading interface.
+import/export; versioned VoidRSS state archives; CSS-selector web feeds; on-demand
+readability extraction; cleanup previews; appearance controls; and a responsive
+reading interface.
 
-Per-feed automatic extraction, WebSub, rules, saved views, and Google Reader
-client compatibility are specified in the implementation plan and remain later
+WebSub, rules, saved views, offline mutations, and Google Reader client
+compatibility are specified in the implementation plan and remain later
 milestones. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
 AI features are deliberately out of scope for version 1. Future integrations must
@@ -60,8 +61,10 @@ the legacy Docker cloudflared service.
 
 The database, uploaded backgrounds, and backups live below `/data`. VoidRSS uses
 SQLite WAL mode and creates consistent backups using SQLite's backup facilities.
-Keep `VOIDRSS_SECRET_KEY` separately; it is intentionally excluded from exports
-and backups.
+The Import & Export screen can also create a portable ZIP containing selected
+subscriptions, Web Feed Builder definitions, article state, and optionally
+stored article content. Keep `VOIDRSS_SECRET_KEY` separately; it is intentionally
+excluded from exports and backups.
 
 Useful commands:
 

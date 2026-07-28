@@ -64,10 +64,15 @@ single-user workload.
 - [x] Article labels and full-text search.
 - [x] Newest/oldest order and feed/folder/status filters.
 - [x] Cursor pagination.
-- [x] OPML import and export.
+- [x] OPML import plus scoped export for all, enabled, disabled, error,
+  unfoldered, or recursively selected folder subscriptions.
+- [x] Versioned ZIP export/import for subscriptions, Web Feed Builder
+  definitions, saved/labelled articles, read/archive state, and optional stored
+  content.
+- [x] VoidRSS-native static HTML Web Feed Builder using validated CSS selectors,
+  safe network fetching, preview, editing, and normal scheduled ingestion.
 - [x] Advisory cleanup preview and explicit cleanup execution.
 - [x] SQLite-native consistent backups and a database doctor command.
-- [x] A small offline cache for the shell and recently requested article pages.
 - [x] Multi-stage, non-root, read-only Docker image.
 - [x] Traefik Compose labels for the existing `datashard-network`.
 
@@ -83,8 +88,8 @@ single-user workload.
 - [ ] Add database benchmarks at 100k, 500k, and 1m articles.
 - [ ] Add Playwright keyboard, narrow-screen, and accessibility tests.
 - [ ] Make OPML import a durable background job with a review/dry-run screen.
-- [ ] Add JSON export/import for saved, labelled, and read state so FreshRSS
-  migration can include more than subscriptions.
+- [x] Add a validated, versioned export/import format for saved, labelled, read,
+  and archived state so migration can include more than subscriptions.
 
 Exit criteria: no known data-loss path, repeatable backup/restore exercise,
 accessible primary workflows, and acceptable list/search latency at 500k rows.
@@ -117,6 +122,9 @@ accessible primary workflows, and acceptable list/search latency at 500k rows.
 
 ### Sidebar and responsive shell
 
+- [x] Nested subscription tree: feeds under folders (multi-folder membership
+  supported), Unfoldered group, collapsible folders with persisted expand state,
+  and a sticky filter for folders/feeds/labels.
 - [x] Expose a clear desktop sidebar toggle in the top bar and retain a keyboard
   shortcut for it.
 - [x] Add a drag handle for resizing the primary sidebar within sensible minimum
@@ -171,8 +179,9 @@ reader.
   filtered to that label or tag, with an obvious removable filter chip.
 - [x] Add label and source-tag filter pickers to All Articles, folder, feed,
   saved, and search views.
-- [ ] Support multiple same-kind filters with explicit `match all` and
-  `match any` behavior.
+- [x] Support multiple source-tag filters with explicit match modes
+  (`any` / `all` / `none`), scoped tag facets with counts for the current
+  view, and an in-column filter panel (replacing the global tag dropdown).
 - [x] Show compact label/tag indicators on article-list rows, while
   preventing large publisher tag sets from overwhelming the minimal layout.
 - [ ] Keep the existing article-label editor for adding and removing user labels,
@@ -234,6 +243,25 @@ reader.
   preference without overwriting a reader font the user explicitly selected.
 - [x] Verify Spectral at supported text sizes in light and dark themes,
   including bold, italic, code-adjacent text, and long-form article headings.
+
+### Data portability and web feeds
+
+- [x] Rename the library transfer surface to Import & Export.
+- [x] Export recursive folder scopes without requiring individual feed
+  checkboxes.
+- [x] Distinguish interoperable OPML from the VoidRSS archive that preserves
+  application-specific state.
+- [x] Preserve Web Feed Builder definitions in VoidRSS archives; OPML remains
+  standards-oriented and therefore cannot carry those selectors.
+- [x] Build feeds from static server-rendered HTML with a repeating-item CSS
+  selector and field selectors for title, link, content, summary, date, author,
+  and thumbnail.
+- [x] Validate and preview selectors before creation, retain editing and test
+  controls in feed management, and process web feeds through the normal refresh
+  and retention pipeline.
+- [ ] Add optional transform helpers for awkward markup only after real-world
+  selector usage identifies a small, safe set. Do not add arbitrary script
+  execution.
 
 ### Saved views and query language
 

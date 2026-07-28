@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -140,10 +142,104 @@ func (s *Server) exportOPML(response http.ResponseWriter, request *http.Request)
 		handleStoreError(response, err)
 		return
 	}
+	scope := strings.TrimSpace(request.URL.Query().Get("scope"))
+	if scope == "" {
+		scope = "all"
+	}
+	folderID := parseQueryInt(request, "folderId")
+	document, filename, err := scopedOPML(feeds, folders, scope, folderID)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err.Error())
+		return
+	}
+	encoded, err := encodeOPML(document)
+	if err != nil {
+		handleStoreError(response, err)
+		return
+	}
+	response.Header().Set("Content-Type", "text/x-opml; charset=utf-8")
+	response.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	_, _ = response.Write(encoded)
+}
+
+func scopedOPML(
+	feeds []store.Feed,
+	folders []store.Folder,
+	scope string,
+	folderID int64,
+) (opmlDocument, string, error) {
+	selectedFolders := make(map[int64]bool)
+	selectedFeeds := make(map[int64]bool)
+	filename := "voidrss-subscriptions.opml"
+	switch scope {
+	case "all":
+		for _, subscription := range feeds {
+			selectedFeeds[subscription.ID] = true
+		}
+		for _, folder := range folders {
+			selectedFolders[folder.ID] = true
+		}
+	case "enabled", "disabled", "errors", "unfoldered":
+		filename = "voidrss-" + scope + ".opml"
+		for _, subscription := range feeds {
+			matches := scope == "enabled" && subscription.Enabled ||
+				scope == "disabled" && !subscription.Enabled ||
+				scope == "errors" && subscription.LastError != "" ||
+				scope == "unfoldered" && len(subscription.FolderIDs) == 0
+			if matches {
+				selectedFeeds[subscription.ID] = true
+				for _, id := range subscription.FolderIDs {
+					selectedFolders[id] = true
+				}
+			}
+		}
+		includeFolderAncestors(selectedFolders, folders)
+	case "folder":
+		if folderID <= 0 {
+			return opmlDocument{}, "", errors.New("a folder is required for folder export")
+		}
+		found := false
+		for _, folder := range folders {
+			if folder.ID == folderID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return opmlDocument{}, "", errors.New("folder not found")
+		}
+		selectedFolders[folderID] = true
+		changed := true
+		for changed {
+			changed = false
+			for _, folder := range folders {
+				if folder.ParentID != nil && selectedFolders[*folder.ParentID] &&
+					!selectedFolders[folder.ID] {
+					selectedFolders[folder.ID] = true
+					changed = true
+				}
+			}
+		}
+		for _, subscription := range feeds {
+			for _, id := range subscription.FolderIDs {
+				if selectedFolders[id] {
+					selectedFeeds[subscription.ID] = true
+					break
+				}
+			}
+		}
+		filename = fmt.Sprintf("voidrss-folder-%d.opml", folderID)
+	default:
+		return opmlDocument{}, "", errors.New("unknown OPML export scope")
+	}
+
 	byParent := make(map[int64][]store.Folder)
 	for _, folder := range folders {
+		if !selectedFolders[folder.ID] {
+			continue
+		}
 		parent := int64(0)
-		if folder.ParentID != nil {
+		if folder.ParentID != nil && selectedFolders[*folder.ParentID] {
 			parent = *folder.ParentID
 		}
 		byParent[parent] = append(byParent[parent], folder)
@@ -152,7 +248,8 @@ func (s *Server) exportOPML(response http.ResponseWriter, request *http.Request)
 	makeFolder = func(folder store.Folder) opmlOutline {
 		outline := opmlOutline{Text: folder.Name, Title: folder.Name}
 		for _, subscription := range feeds {
-			if containsID(subscription.FolderIDs, folder.ID) {
+			if selectedFeeds[subscription.ID] &&
+				containsID(subscription.FolderIDs, folder.ID) {
 				outline.Outlines = append(outline.Outlines, feedOutline(subscription))
 			}
 		}
@@ -171,16 +268,36 @@ func (s *Server) exportOPML(response http.ResponseWriter, request *http.Request)
 		document.Body.Outlines = append(document.Body.Outlines, makeFolder(folder))
 	}
 	for _, subscription := range feeds {
-		if len(subscription.FolderIDs) == 0 {
+		if selectedFeeds[subscription.ID] && len(subscription.FolderIDs) == 0 {
 			document.Body.Outlines = append(document.Body.Outlines, feedOutline(subscription))
 		}
 	}
-	response.Header().Set("Content-Type", "text/x-opml; charset=utf-8")
-	response.Header().Set("Content-Disposition", `attachment; filename="voidrss-subscriptions.opml"`)
-	_, _ = response.Write([]byte(xml.Header))
-	encoder := xml.NewEncoder(response)
+	return document, filename, nil
+}
+
+func includeFolderAncestors(selected map[int64]bool, folders []store.Folder) {
+	parentByID := make(map[int64]*int64, len(folders))
+	for index := range folders {
+		parentByID[folders[index].ID] = folders[index].ParentID
+	}
+	for id := range selected {
+		parent := parentByID[id]
+		for parent != nil {
+			selected[*parent] = true
+			parent = parentByID[*parent]
+		}
+	}
+}
+
+func encodeOPML(document opmlDocument) ([]byte, error) {
+	var output bytes.Buffer
+	output.WriteString(xml.Header)
+	encoder := xml.NewEncoder(&output)
 	encoder.Indent("", "  ")
-	_ = encoder.Encode(document)
+	if err := encoder.Encode(document); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
 }
 
 func feedOutline(subscription store.Feed) opmlOutline {
@@ -212,13 +329,27 @@ func (s *Server) importOPML(response http.ResponseWriter, request *http.Request)
 		writeError(response, http.StatusBadRequest, "invalid OPML: "+err.Error())
 		return
 	}
+	report := s.importOPMLDocument(request.Context(), document)
+	writeJSON(response, http.StatusOK, report)
+}
 
-	existingFolders, _ := s.store.Folders(request.Context())
+type opmlImportReport struct {
+	Imported          int `json:"imported"`
+	Skipped           int `json:"skipped"`
+	FoldersCreated    int `json:"foldersCreated"`
+	MembershipsMerged int `json:"membershipsMerged"`
+}
+
+func (s *Server) importOPMLDocument(
+	ctx context.Context,
+	document opmlDocument,
+) opmlImportReport {
+	existingFolders, _ := s.store.Folders(ctx)
 	folderIndex := make(map[string]int64)
 	for _, folder := range existingFolders {
 		folderIndex[folderKey(folder.ParentID, folder.Name)] = folder.ID
 	}
-	imported, skipped, foldersCreated, membershipsMerged := 0, 0, 0, 0
+	report := opmlImportReport{}
 	var walk func([]opmlOutline, *int64)
 	walk = func(outlines []opmlOutline, parentID *int64) {
 		for _, outline := range outlines {
@@ -232,18 +363,18 @@ func (s *Server) importOPML(response http.ResponseWriter, request *http.Request)
 					folderIDs = []int64{*parentID}
 				}
 				if exists, err := s.store.MergeFeedFoldersByURL(
-					request.Context(), outline.XMLURL, folderIDs,
+					ctx, outline.XMLURL, folderIDs,
 				); err == nil && exists {
-					skipped++
+					report.Skipped++
 					if len(folderIDs) > 0 {
-						membershipsMerged++
+						report.MembershipsMerged++
 					}
 					continue
 				}
-				if _, err := s.store.CreateFeed(request.Context(), outline.XMLURL, title, folderIDs); err != nil {
-					skipped++
+				if _, err := s.store.CreateFeed(ctx, outline.XMLURL, title, folderIDs); err != nil {
+					report.Skipped++
 				} else {
-					imported++
+					report.Imported++
 				}
 				continue
 			}
@@ -252,20 +383,17 @@ func (s *Server) importOPML(response http.ResponseWriter, request *http.Request)
 				key := folderKey(parentID, title)
 				if id, exists := folderIndex[key]; exists {
 					nextParent = &id
-				} else if folder, err := s.store.CreateFolder(request.Context(), title, parentID); err == nil {
+				} else if folder, err := s.store.CreateFolder(ctx, title, parentID); err == nil {
 					folderIndex[key] = folder.ID
 					nextParent = &folder.ID
-					foldersCreated++
+					report.FoldersCreated++
 				}
 			}
 			walk(outline.Outlines, nextParent)
 		}
 	}
 	walk(document.Body.Outlines, nil)
-	writeJSON(response, http.StatusOK, map[string]int{
-		"imported": imported, "skipped": skipped, "foldersCreated": foldersCreated,
-		"membershipsMerged": membershipsMerged,
-	})
+	return report
 }
 
 func folderKey(parentID *int64, name string) string {

@@ -5,7 +5,10 @@ import type {
   Feed,
   Folder,
   Label,
-  RefreshOperation
+  RefreshOperation,
+  SourceTagFacet,
+  WebFeedDefinition,
+  WebFeedPreview
 } from './types';
 
 const apiRoot = '/api/v1';
@@ -40,6 +43,8 @@ export const api = {
   bootstrap: () => request<Bootstrap>('/bootstrap'),
   articles: (params: URLSearchParams) =>
     request<ArticlePage>(`/articles?${params.toString()}`),
+  tagFacets: (params: URLSearchParams) =>
+    request<{ tags: SourceTagFacet[] }>(`/tags?${params.toString()}`),
   article: (id: number) => request<Article>(`/articles/${id}`),
   patchArticle: (id: number, patch: Record<string, unknown>) =>
     request<Article>(`/articles/${id}`, {
@@ -53,8 +58,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(scope)
     }),
-  createFeed: (payload: { url: string; title?: string; folderIds?: number[] }) =>
+  createFeed: (payload: {
+    url: string;
+    title?: string;
+    folderIds?: number[];
+    webFeed?: WebFeedDefinition;
+  }) =>
     request<Feed>('/feeds', { method: 'POST', body: JSON.stringify(payload) }),
+  previewWebFeed: (url: string, webFeed: WebFeedDefinition) =>
+    request<WebFeedPreview>('/web-feeds/preview', {
+      method: 'POST',
+      body: JSON.stringify({ url, webFeed })
+    }),
   patchFeed: (
     id: number,
     payload: {
@@ -63,6 +78,7 @@ export const api = {
       refreshIntervalSeconds: number;
       extractionMode: string;
       folderIds: number[];
+      webFeed?: WebFeedDefinition;
     }
   ) => request<Feed>(`/feeds/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteFeed: (id: number) => request<void>(`/feeds/${id}`, { method: 'DELETE' }),
@@ -106,6 +122,22 @@ export const api = {
       '/import/opml',
       { method: 'POST', body: form }
     );
+  },
+  importArchive: (file: File) => {
+    const form = new FormData();
+    form.set('archive', file);
+    return request<{
+      subscriptions: {
+        imported: number;
+        skipped: number;
+        foldersCreated: number;
+        membershipsMerged: number;
+      };
+      webFeedsRestored: number;
+      articlesRestored: number;
+      articlesCreated: number;
+      skipped: number;
+    }>('/import/archive', { method: 'POST', body: form });
   },
   putSetting: <T>(group: string, value: T) =>
     request<T>(`/settings/${group}`, { method: 'PUT', body: JSON.stringify(value) }),
