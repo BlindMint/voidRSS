@@ -98,18 +98,18 @@ accessible primary workflows, and acceptable list/search latency at 500k rows.
 
 ### Library organization
 
-- [x] Turn the folder manager into a membership editor: selecting a folder shows
-  its current members (filterable) and a typeahead to add feeds. Avoid listing
-  every feed with checkboxes.
-- [x] Show an explicit "Unfoldered" collection with per-feed "Add to folder…"
+- [x] Consolidate folder management into the Feeds tab as a searchable,
+  bookmark-manager-style Collections tree. Selecting a collection shows its
+  directly assigned feeds in the adjacent inventory.
+- [x] Show an explicit "Unfoldered" collection with per-feed "Add to collection…"
   assignment.
-- [x] Allow folder rename and reparenting without deleting it, with cycle
-  protection in the store (UI parent picker excludes self/descendants).
-- [x] Expand folder and feed manager rows on row click (chevron affordance), not
-  only via a small Manage/Edit control.
+- [x] Allow collection creation, inline rename, ordering, drag-to-nest, and
+  explicit "Move to…" reparenting without deletion; preserve cycle protection.
+- [x] Keep feed rows compact with an always-visible action menu, and open feed
+  settings in a focused modal instead of expanding inventory rows.
 - [x] Feed inventory search, filter (enabled/disabled/errors/unfoldered), and
   sort; folder membership as chips plus typeahead add on the feed editor.
-- [ ] Add folder ordering and explicit bulk move/add/remove operations.
+- [x] Add folder ordering and explicit bulk move/add/remove operations.
 - [x] Add folder membership controls to each feed's edit view. A feed may remain
   in more than one folder; the UI must not accidentally collapse this to a
   single-folder model.
@@ -119,6 +119,9 @@ accessible primary workflows, and acceptable list/search latency at 500k rows.
 - [x] Merge imported folder memberships when an OPML feed already exists instead
   of silently losing that organization.
 - [ ] Move that automatic merge into the planned OPML review/dry-run screen.
+- [x] Apply nested folder scope recursively and consistently to unread counts,
+  article views, refresh, mark-read, and export.
+- [x] Preserve and reparent child folders when deleting a parent folder.
 
 ### Sidebar and responsive shell
 

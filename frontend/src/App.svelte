@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   import { api } from './lib/api';
   import {
     UNFOLDERED_ID,
+    buildCollectionRows,
     buildSubscriptionNavRows,
     expandForScope,
     loadExpandedFolderIDs,
@@ -26,7 +27,7 @@
   } from './lib/types';
 
   type Scope = {
-    kind: 'all' | 'starred' | 'feed' | 'folder' | 'label';
+    kind: 'all' | 'starred' | 'feed' | 'folder' | 'unfoldered' | 'label';
     id?: number;
     title: string;
   };
@@ -97,12 +98,12 @@
   let mobileLayout = false;
   let addFeedOpen = false;
   let moreOpen = false;
-  type MoreTab = 'feeds' | 'folders' | 'labels' | 'data' | 'settings';
+  type MoreTab = 'feeds' | 'labels' | 'data' | 'settings';
   let moreTab: MoreTab = 'feeds';
   let addMode: 'feed' | 'web' = 'feed';
   let addURL = '';
   let addTitle = '';
-  let addFolderID = 0;
+  let addFolderIDs: number[] = [];
   let addBusy = false;
   let webFeedDraft: WebFeedDefinition = { ...emptyWebFeed };
   let webFeedPreview: WebFeedPreview | null = null;
@@ -118,9 +119,11 @@
   let reading: Reading = defaultReading;
   let cleanup: Cleanup = defaultCleanup;
   let view: 'split' | 'list' | 'reader' = 'split';
-  let cleanupPreview:
-    | { candidateArticles: number; estimatedBytes: number; enabled: boolean }
-    | null = null;
+  let cleanupPreview: {
+    candidateArticles: number;
+    estimatedBytes: number;
+    enabled: boolean;
+  } | null = null;
   let extracting = false;
   let labelMenuOpen = false;
   let viewOptionsOpen = false;
@@ -133,32 +136,49 @@
   let tagFacetSort: 'alpha' | 'count' = 'alpha';
   let loadingTagFacets = false;
   let expandedFeedID = 0;
-  let expandedFolderID = 0;
   let feedManagerSearch = '';
   let feedManagerFilter: 'all' | 'enabled' | 'disabled' | 'errors' | 'unfoldered' = 'all';
   let feedManagerSort: 'name' | 'unread' | 'errors' = 'name';
+  let feedManagerFolderID = 0;
+  let feedSelectionMode = false;
+  let selectedFeedIDs: number[] = [];
+  let bulkFolderID = 0;
   let feedFolderAddQuery = '';
   let feedFolderPickerOpen = false;
-  let folderMemberFilter = '';
-  let folderAddQuery = '';
-  let folderAddPickerOpen = false;
-  let unfolderedSearch = '';
-  let navMenu: null | { kind: 'feed' | 'folder'; id: number } = null;
+  let collectionExpandedIDs: number[] = [];
+  let collectionCreateOpen = false;
+  let collectionRenameID = 0;
+  let collectionRenameDraft = '';
+  let organizerMenu: null | { kind: 'feed' | 'folder'; id: number } = null;
+  let moveDialog:
+    | { kind: 'folder'; id: number }
+    | { kind: 'feed'; id: number; fromFolderId?: number; mode: 'move' | 'add' }
+    | null = null;
+  let moveTargetID = 0;
+  let navMenu: null | {
+    kind: 'feed' | 'folder';
+    id: number;
+    contextId?: number;
+  } = null;
+  let draggingFeed: null | { id: number; fromFolderId?: number } = null;
+  let feedDropTargetFolderID = 0;
+  let draggingFolderID = 0;
+  /** Where a dragged collection will land if released now. */
+  let folderDropHint: null | {
+    kind: 'before' | 'after' | 'into' | 'root';
+    targetID?: number;
+  } = null;
   let refreshOperation: RefreshOperation | null = null;
   let refreshTimer: number | undefined;
-  let opmlExportScope:
-    | 'all'
-    | 'enabled'
-    | 'disabled'
-    | 'errors'
-    | 'unfoldered'
-    | 'folder' = 'all';
+  let opmlExportScope: 'all' | 'enabled' | 'disabled' | 'errors' | 'unfoldered' | 'folder' = 'all';
   let opmlExportFolderID = 0;
   let archiveSubscriptions = true;
   let archiveSaved = true;
   let archiveLabelled = false;
   let archiveState = false;
   let archiveContent = true;
+  let toastActionLabel = '';
+  let toastAction: (() => void) | null = null;
 
   onMount(() => {
     expandedFolderIDs = loadExpandedFolderIDs();
@@ -196,6 +216,35 @@
     expandedFolderIDs,
     sidebarFilter
   );
+  /** Index in the primary nav tree after which the "after" drop line is drawn. */
+  $: navFolderDropAfterIndex = (() => {
+    if (folderDropHint?.kind !== 'after' || !folderDropHint.targetID) return -1;
+    const start = subscriptionNavRows.findIndex(
+      (row) => row.type === 'folder' && row.id === folderDropHint?.targetID
+    );
+    if (start < 0) return -1;
+    const baseDepth = subscriptionNavRows[start].depth;
+    let end = start;
+    for (let i = start + 1; i < subscriptionNavRows.length; i += 1) {
+      if (subscriptionNavRows[i].depth <= baseDepth) break;
+      end = i;
+    }
+    return end;
+  })();
+  $: navFolderDropLineDepth =
+    folderDropHint?.kind === 'after' && folderDropHint.targetID
+      ? (subscriptionNavRows.find(
+          (row) => row.type === 'folder' && row.id === folderDropHint?.targetID
+        )?.depth ?? 0)
+      : 0;
+
+  $: moreTitle = {
+    feeds: 'Feeds',
+    labels: 'Labels',
+    data: 'Data',
+    settings: 'Settings'
+  }[moreTab];
+  $: moreKicker = moreTab === 'settings' ? 'Preferences' : 'Library';
 
   $: filteredLabels = (data?.labels ?? []).filter((label) => {
     const q = sidebarFilter.trim().toLowerCase();
@@ -216,12 +265,10 @@
         readerFont:
           storedReaderFont === 'serif'
             ? 'spectral'
-            : (storedReaderFont as Appearance['readerFont'] | undefined) ??
-              defaultAppearance.readerFont
+            : ((storedReaderFont as Appearance['readerFont'] | undefined) ??
+              defaultAppearance.readerFont)
       };
-      nextAppearance.articleListRatio = normalizeArticleListRatio(
-        nextAppearance.articleListRatio
-      );
+      nextAppearance.articleListRatio = normalizeArticleListRatio(nextAppearance.articleListRatio);
       appearance = nextAppearance;
       reading = { ...defaultReading, ...data.settings.reading };
       cleanup = { ...defaultCleanup, ...data.settings.cleanup };
@@ -238,6 +285,7 @@
     });
     if (scope.kind === 'feed' && scope.id) params.set('feedId', String(scope.id));
     if (scope.kind === 'folder' && scope.id) params.set('folderId', String(scope.id));
+    if (scope.kind === 'unfoldered') params.set('folderId', String(UNFOLDERED_ID));
     if (scope.kind === 'label' && scope.id) params.set('labelId', String(scope.id));
     if (scope.kind !== 'label' && labelFilter) params.set('labelId', String(labelFilter));
     if (search.trim()) params.set('q', search.trim());
@@ -319,36 +367,12 @@
     moreOpen = false;
   }
 
-  function moreHeading(): string {
-    switch (moreTab) {
-      case 'feeds':
-        return 'Feeds';
-      case 'folders':
-        return 'Folders';
-      case 'labels':
-        return 'Labels';
-      case 'data':
-        return 'Data';
-      case 'settings':
-        return 'Settings';
-    }
-  }
-
-  /** Single control: first click selects (+ expands); click again toggles expand only. */
   function activateFolder(folderId: number, name: string) {
-    const isSelected = scope.kind === 'folder' && scope.id === folderId;
-    if (!isSelected) {
-      void chooseScope({ kind: 'folder', id: folderId, title: name });
-      return;
-    }
-    // While filtering, branches are auto-expanded — keep selection only.
-    if (sidebarFilter.trim()) return;
-    toggleFolderExpand(folderId);
+    void chooseScope({ kind: 'folder', id: folderId, title: name });
   }
 
   function activateUnfoldered() {
-    if (sidebarFilter.trim()) return;
-    toggleFolderExpand(UNFOLDERED_ID);
+    void chooseScope({ kind: 'unfoldered', title: 'Unfoldered' });
   }
 
   function toggleFilterPanel() {
@@ -404,7 +428,13 @@
           item.id === selected?.id ? { ...item, readAt: selected.readAt } : item
         );
         if (data) {
-          data = { ...data, stats: { ...data.stats, unread: Math.max(0, data.stats.unread - 1) } };
+          data = {
+            ...data,
+            stats: {
+              ...data.stats,
+              unread: Math.max(0, data.stats.unread - 1)
+            }
+          };
         }
       }
       maybeExtract(selected);
@@ -416,10 +446,16 @@
   async function toggleState(field: 'read' | 'starred' | 'archived') {
     if (!selected) return;
     const current =
-      field === 'read' ? selected.readAt : field === 'starred' ? selected.starredAt : selected.archivedAt;
+      field === 'read'
+        ? selected.readAt
+        : field === 'starred'
+          ? selected.starredAt
+          : selected.archivedAt;
     try {
       selected = await api.patchArticle(selected.id, { [field]: !current });
-      articles = articles.map((item) => (item.id === selected?.id ? { ...item, ...selected } : item));
+      articles = articles.map((item) =>
+        item.id === selected?.id ? { ...item, ...selected } : item
+      );
       showToast(
         field === 'starred'
           ? selected.starredAt
@@ -442,7 +478,9 @@
     try {
       const extracted = await api.extractArticle(article.id);
       if (selected?.id === extracted.id) selected = extracted;
-      articles = articles.map((item) => (item.id === extracted.id ? { ...item, ...extracted } : item));
+      articles = articles.map((item) =>
+        item.id === extracted.id ? { ...item, ...extracted } : item
+      );
       if (!quiet) showToast('Reader view extracted');
     } catch (cause) {
       if (!quiet) showToast(message(cause));
@@ -499,11 +537,10 @@
     }
   }
 
-  async function markScopeRead() {
+  async function markArticlesRead(target: { feedId?: number; folderId?: number } = {}) {
     try {
       const result = await api.markRead({
-        feedId: scope.kind === 'feed' ? scope.id : undefined,
-        folderId: scope.kind === 'folder' ? scope.id : undefined,
+        ...target,
         before: Date.now()
       });
       showToast(`${result.updated} article${result.updated === 1 ? '' : 's'} marked read`);
@@ -511,6 +548,14 @@
     } catch (cause) {
       showToast(message(cause));
     }
+  }
+
+  function markScopeRead() {
+    return markArticlesRead({
+      feedId: scope.kind === 'feed' ? scope.id : undefined,
+      folderId:
+        scope.kind === 'folder' ? scope.id : scope.kind === 'unfoldered' ? UNFOLDERED_ID : undefined
+    });
   }
 
   async function addFeed() {
@@ -521,12 +566,12 @@
       await api.createFeed({
         url: addURL.trim(),
         title: addTitle.trim() || undefined,
-        folderIds: addFolderID ? [addFolderID] : undefined,
+        folderIds: addFolderIDs.length ? addFolderIDs : undefined,
         webFeed: creatingWebFeed ? webFeedDraft : undefined
       });
       addURL = '';
       addTitle = '';
-      addFolderID = 0;
+      addFolderIDs = [];
       webFeedDraft = { ...emptyWebFeed };
       webFeedPreview = null;
       addMode = 'feed';
@@ -542,6 +587,17 @@
     } finally {
       addBusy = false;
     }
+  }
+
+  function openAddFeed(folderID = 0) {
+    addFolderIDs = folderID > 0 ? [folderID] : [];
+    addFeedOpen = true;
+  }
+
+  function toggleAddFolder(folderID: number) {
+    addFolderIDs = addFolderIDs.includes(folderID)
+      ? addFolderIDs.filter((id) => id !== folderID)
+      : [...addFolderIDs, folderID];
   }
 
   async function previewWebFeed() {
@@ -573,11 +629,7 @@
     }
   }
 
-  async function refreshCurrentView() {
-    const requestScope = {
-      feedId: scope.kind === 'feed' ? scope.id : undefined,
-      folderId: scope.kind === 'folder' ? scope.id : undefined
-    };
+  async function refreshScope(requestScope: { feedId?: number; folderId?: number }) {
     try {
       refreshOperation = await api.startRefresh(requestScope);
       if (refreshOperation.total === 0) {
@@ -592,6 +644,14 @@
     } catch (cause) {
       showToast(message(cause));
     }
+  }
+
+  async function refreshCurrentView() {
+    await refreshScope({
+      feedId: scope.kind === 'feed' ? scope.id : undefined,
+      folderId:
+        scope.kind === 'folder' ? scope.id : scope.kind === 'unfoldered' ? UNFOLDERED_ID : undefined
+    });
   }
 
   async function pollRefresh(operationID: string) {
@@ -618,18 +678,13 @@
     }
   }
 
-  async function updateFeed(
-    feed: Feed,
-    patch: Partial<Feed>,
-    options: { quiet?: boolean } = {}
-  ) {
+  async function updateFeed(feed: Feed, patch: Partial<Feed>, options: { quiet?: boolean } = {}) {
     managerBusy = true;
     try {
       await api.patchFeed(feed.id, {
         title: patch.title ?? feed.title,
         enabled: patch.enabled ?? feed.enabled,
-        refreshIntervalSeconds:
-          patch.refreshIntervalSeconds ?? feed.refreshIntervalSeconds,
+        refreshIntervalSeconds: patch.refreshIntervalSeconds ?? feed.refreshIntervalSeconds,
         extractionMode: patch.extractionMode ?? feed.extractionMode,
         folderIds: patch.folderIds ?? feed.folderIds,
         webFeed: patch.webFeed
@@ -666,14 +721,19 @@
     if (!newFolderName.trim()) return;
     managerBusy = true;
     try {
-      await api.createFolder({
+      const folder = await api.createFolder({
         name: newFolderName.trim(),
         parentId: newFolderParent || undefined
       });
       newFolderName = '';
+      collectionCreateOpen = false;
+      if (newFolderParent && !collectionExpandedIDs.includes(newFolderParent)) {
+        collectionExpandedIDs = [...collectionExpandedIDs, newFolderParent];
+      }
       newFolderParent = 0;
       await loadBootstrap();
-      showToast('Folder created');
+      feedManagerFolderID = folder.id;
+      showToast('Collection created');
     } catch (cause) {
       showToast(message(cause));
     } finally {
@@ -682,11 +742,21 @@
   }
 
   async function deleteFolder(id: number, name: string) {
-    if (!window.confirm(`Delete folder “${name}”? Its feeds will be kept.`)) return;
+    const childCount = data?.folders.filter((folder) => folder.parentId === id).length ?? 0;
+    const detail = childCount
+      ? ` ${childCount} direct child collection${childCount === 1 ? '' : 's'} will move up one level.`
+      : '';
+    if (
+      !window.confirm(`Delete collection “${name}”?${detail} Its feeds and articles will be kept.`)
+    ) {
+      return;
+    }
     try {
       await api.deleteFolder(id);
+      if (feedManagerFolderID === id) feedManagerFolderID = 0;
+      collectionExpandedIDs = collectionExpandedIDs.filter((folderID) => folderID !== id);
       await loadBootstrap();
-      showToast('Folder deleted');
+      showToast('Collection deleted');
     } catch (cause) {
       showToast(message(cause));
     }
@@ -701,7 +771,7 @@
         parentId: parentID || undefined
       });
       await loadBootstrap();
-      showToast('Folder updated');
+      showToast('Collection updated');
     } catch (cause) {
       showToast(message(cause));
     } finally {
@@ -723,22 +793,18 @@
     );
   }
 
-  const feedPickerSoftCap = 50;
-
-  function toggleExpandFeed(feedID: number) {
-    expandedFeedID = expandedFeedID === feedID ? 0 : feedID;
+  function openFeedEditor(feedID: number, openFolderPicker = false) {
+    expandedFeedID = feedID;
     feedFolderAddQuery = '';
-    feedFolderPickerOpen = expandedFeedID === feedID;
+    feedFolderPickerOpen = openFolderPicker;
     navMenu = null;
+    organizerMenu = null;
   }
 
-  function toggleExpandFolder(folderID: number) {
-    expandedFolderID = expandedFolderID === folderID ? 0 : folderID;
-    folderMemberFilter = '';
-    folderAddQuery = '';
-    folderAddPickerOpen = false;
-    unfolderedSearch = '';
-    navMenu = null;
+  function closeFeedEditor() {
+    expandedFeedID = 0;
+    feedFolderAddQuery = '';
+    feedFolderPickerOpen = false;
   }
 
   function matchesFeedQuery(feed: Feed, query: string) {
@@ -756,10 +822,17 @@
     feeds: Feed[],
     search: string,
     filter: typeof feedManagerFilter,
-    sortMode: typeof feedManagerSort
+    sortMode: typeof feedManagerSort,
+    folderID: number
   ): Feed[] {
+    const searching = search.trim().length > 0;
     const filtered = feeds.filter((feed) => {
       if (!matchesFeedQuery(feed, search)) return false;
+      // Non-empty search matches all feeds (Brave-style), ignoring selected collection.
+      if (!searching) {
+        if (folderID > 0 && !feed.folderIds.includes(folderID)) return false;
+        if (folderID < 0 && feed.folderIds.length > 0) return false;
+      }
       if (filter === 'enabled') return feed.enabled;
       if (filter === 'disabled') return !feed.enabled;
       if (filter === 'errors') return feed.consecutiveFailures > 0;
@@ -767,42 +840,33 @@
       return true;
     });
     return filtered.sort((a, b) => {
-      if (sortMode === 'unread') return b.unread - a.unread || a.title.localeCompare(b.title);
-      if (sortMode === 'errors') {
-        return (
-          b.consecutiveFailures - a.consecutiveFailures || a.title.localeCompare(b.title)
-        );
+      if (sortMode === 'unread') {
+        return b.unread - a.unread || compareFeedTitles(a, b);
       }
-      return a.title.localeCompare(b.title);
+      if (sortMode === 'errors') {
+        return b.consecutiveFailures - a.consecutiveFailures || compareFeedTitles(a, b);
+      }
+      // A–Z (default)
+      return compareFeedTitles(a, b);
     });
   }
 
-  function listFolderMembers(feeds: Feed[], folderID: number, filter: string): Feed[] {
-    return feeds
-      .filter((feed) => feed.folderIds.includes(folderID))
-      .filter((feed) => matchesFeedQuery(feed, filter))
-      .sort((a, b) => a.title.localeCompare(b.title));
+  /** Collection names for a feed row (path context, especially during search-all). */
+  function feedCollectionLabels(feed: Feed): string {
+    if (!feed.folderIds.length) return 'Unfoldered';
+    return feed.folderIds.map((id) => folderName(id)).join(' · ');
   }
 
-  function listFolderAddCandidates(feeds: Feed[], folderID: number, query: string): Feed[] {
-    return feeds
-      .filter((feed) => !feed.folderIds.includes(folderID))
-      .filter((feed) => matchesFeedQuery(feed, query))
-      .sort((a, b) => a.title.localeCompare(b.title));
+  function compareFeedTitles(a: Feed, b: Feed) {
+    return (
+      a.title.localeCompare(b.title, undefined, {
+        sensitivity: 'base',
+        numeric: true
+      }) || a.id - b.id
+    );
   }
 
-  function listUnfolderedFeeds(feeds: Feed[], filter: string): Feed[] {
-    return feeds
-      .filter((feed) => feed.folderIds.length === 0)
-      .filter((feed) => matchesFeedQuery(feed, filter))
-      .sort((a, b) => a.title.localeCompare(b.title));
-  }
-
-  function listFeedFolderCandidates(
-    folders: Folder[],
-    feed: Feed,
-    query: string
-  ): Folder[] {
+  function listFeedFolderCandidates(folders: Folder[], feed: Feed, query: string): Folder[] {
     const q = query.trim().toLowerCase();
     return folders
       .filter((folder) => !feed.folderIds.includes(folder.id))
@@ -817,19 +881,9 @@
     allFeeds,
     feedManagerSearch,
     feedManagerFilter,
-    feedManagerSort
+    feedManagerSort,
+    feedManagerFolderID
   );
-  $: openFolderMembers =
-    expandedFolderID > 0
-      ? listFolderMembers(allFeeds, expandedFolderID, folderMemberFilter)
-      : [];
-  $: openFolderAddAll =
-    expandedFolderID > 0
-      ? listFolderAddCandidates(allFeeds, expandedFolderID, folderAddQuery)
-      : [];
-  $: openFolderAddVisible = openFolderAddAll.slice(0, feedPickerSoftCap);
-  $: openUnfolderedFeeds =
-    expandedFolderID === -1 ? listUnfolderedFeeds(allFeeds, unfolderedSearch) : [];
   $: expandedFeed = allFeeds.find((feed) => feed.id === expandedFeedID) ?? null;
   $: openFeedFolderOptions = expandedFeed
     ? listFeedFolderCandidates(allFolders, expandedFeed, feedFolderAddQuery)
@@ -838,38 +892,59 @@
   function manageFeedInLibrary(feedID: number, openFolderPicker = false) {
     navMenu = null;
     openMore('feeds');
-    expandedFeedID = feedID;
-    feedFolderAddQuery = '';
-    feedFolderPickerOpen = openFolderPicker;
-    expandedFolderID = 0;
+    openFeedEditor(feedID, openFolderPicker);
+    if (openFolderPicker) {
+      void tick().then(() => {
+        document.querySelector<HTMLInputElement>(`#feed-folder-picker-${feedID}`)?.focus();
+      });
+    }
   }
 
-  function manageFolderInLibrary(folderID: number, openAddPicker = false) {
+  function manageFolderInLibrary(folderID: number) {
     navMenu = null;
-    openMore('folders');
-    expandedFolderID = folderID;
-    folderMemberFilter = '';
-    folderAddQuery = '';
-    folderAddPickerOpen = openAddPicker;
-    expandedFeedID = 0;
+    openMore('feeds');
+    feedManagerFolderID = folderID;
+    expandCollectionAncestors(folderID);
   }
 
-  function toggleNavMenu(kind: 'feed' | 'folder', id: number, event: MouseEvent) {
+  function toggleNavMenu(
+    kind: 'feed' | 'folder',
+    id: number,
+    event: MouseEvent,
+    contextId?: number
+  ) {
     event.preventDefault();
     event.stopPropagation();
-    if (navMenu?.kind === kind && navMenu.id === id) {
+    if (navMenu?.kind === kind && navMenu.id === id && navMenu.contextId === contextId) {
       navMenu = null;
       return;
     }
-    navMenu = { kind, id };
+    navMenu = { kind, id, contextId };
   }
 
   function closeNavMenu() {
     navMenu = null;
   }
 
+  function navigateNavMenu(event: KeyboardEvent) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape'].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === 'Escape') {
+      closeNavMenu();
+      return;
+    }
+    const menu = (event.currentTarget as HTMLElement).closest('.nav-row-menu');
+    const items = Array.from(menu?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'Home') items[0].focus();
+    if (event.key === 'End') items[items.length - 1].focus();
+    if (event.key === 'ArrowDown') items[(index + 1 + items.length) % items.length].focus();
+    if (event.key === 'ArrowUp') items[(index - 1 + items.length) % items.length].focus();
+  }
+
   function folderName(folderID: number) {
-    return data?.folders.find((folder) => folder.id === folderID)?.name ?? 'Folder';
+    return data?.folders.find((folder) => folder.id === folderID)?.name ?? 'Collection';
   }
 
   /** True if folderID is the same as, or a descendant of, ancestorID. */
@@ -892,6 +967,615 @@
 
   function folderFeedCount(folderID: number) {
     return data?.feeds.filter((feed) => feed.folderIds.includes(folderID)).length ?? 0;
+  }
+
+  function expandCollectionAncestors(folderID: number) {
+    const next = new Set(collectionExpandedIDs);
+    let current = data?.folders.find((folder) => folder.id === folderID);
+    let guard = 0;
+    while (current && guard < 32) {
+      if (current.parentId) next.add(current.parentId);
+      current = data?.folders.find((folder) => folder.id === current?.parentId);
+      guard += 1;
+    }
+    collectionExpandedIDs = [...next];
+  }
+
+  function toggleCollection(folderID: number) {
+    collectionExpandedIDs = collectionExpandedIDs.includes(folderID)
+      ? collectionExpandedIDs.filter((id) => id !== folderID)
+      : [...collectionExpandedIDs, folderID];
+  }
+
+  function navigateCollectionTree(event: KeyboardEvent, row: (typeof collectionRows)[number]) {
+    if (
+      ![
+        'ArrowDown',
+        'ArrowUp',
+        'ArrowRight',
+        'ArrowLeft',
+        'Home',
+        'End',
+        'Enter',
+        ' ',
+        'F2'
+      ].includes(event.key)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    if (event.key === 'Enter' || event.key === ' ') {
+      selectCollection(row.folder.id);
+      return;
+    }
+    if (event.key === 'ArrowRight' && row.hasChildren && !row.expanded) {
+      toggleCollection(row.folder.id);
+      return;
+    }
+    if (event.key === 'ArrowLeft' && row.expanded) {
+      toggleCollection(row.folder.id);
+      return;
+    }
+    if (event.key === 'F2') {
+      startCollectionRename(row.folder);
+      return;
+    }
+    const tree = (event.currentTarget as HTMLElement).closest('[role="tree"]');
+    const items = Array.from(tree?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? []);
+    const index = items.indexOf(event.currentTarget as HTMLElement);
+    if (event.key === 'Home') items[0]?.focus();
+    if (event.key === 'End') items[items.length - 1]?.focus();
+    if (event.key === 'ArrowDown') items[Math.min(items.length - 1, index + 1)]?.focus();
+    if (event.key === 'ArrowUp') items[Math.max(0, index - 1)]?.focus();
+  }
+
+  function selectCollection(folderID: number) {
+    feedManagerFolderID = folderID;
+    selectedFeedIDs = [];
+    organizerMenu = null;
+  }
+
+  function startCollectionCreate(parentID = 0) {
+    newFolderName = '';
+    newFolderParent = parentID;
+    collectionCreateOpen = true;
+    organizerMenu = null;
+    if (parentID && !collectionExpandedIDs.includes(parentID)) {
+      collectionExpandedIDs = [...collectionExpandedIDs, parentID];
+    }
+    void tick().then(() => {
+      const id = parentID ? `new-collection-name-${parentID}` : 'new-collection-name';
+      document.querySelector<HTMLInputElement>(`#${id}`)?.focus();
+    });
+  }
+
+  function cancelCollectionCreate() {
+    collectionCreateOpen = false;
+    newFolderName = '';
+    newFolderParent = 0;
+  }
+
+  function startCollectionRename(folder: Folder) {
+    collectionRenameID = folder.id;
+    collectionRenameDraft = folder.name;
+    organizerMenu = null;
+    void tick().then(() => {
+      document.querySelector<HTMLInputElement>(`#collection-name-${folder.id}`)?.select();
+    });
+  }
+
+  async function finishCollectionRename(folder: Folder) {
+    if (collectionRenameID !== folder.id) return;
+    const name = collectionRenameDraft.trim();
+    collectionRenameID = 0;
+    if (!name || name === folder.name) return;
+    await updateFolder(folder, name, folder.parentId);
+  }
+
+  function toggleOrganizerMenu(kind: 'feed' | 'folder', id: number, event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    organizerMenu = organizerMenu?.kind === kind && organizerMenu.id === id ? null : { kind, id };
+  }
+
+  function openMoveFolder(folderID: number) {
+    moveDialog = { kind: 'folder', id: folderID };
+    moveTargetID = data?.folders.find((folder) => folder.id === folderID)?.parentId ?? 0;
+    organizerMenu = null;
+  }
+
+  function openMoveFeed(feedID: number, mode: 'move' | 'add') {
+    moveDialog = {
+      kind: 'feed',
+      id: feedID,
+      fromFolderId: feedManagerFolderID > 0 ? feedManagerFolderID : undefined,
+      mode
+    };
+    moveTargetID = 0;
+    organizerMenu = null;
+  }
+
+  async function applyMove() {
+    if (!moveDialog) return;
+    if (moveDialog.kind === 'folder') {
+      const folder = data?.folders.find((item) => item.id === moveDialog?.id);
+      if (!folder || folder.parentId === (moveTargetID || undefined)) {
+        moveDialog = null;
+        return;
+      }
+      await moveFolderToParent(folder, moveTargetID || undefined);
+      moveDialog = null;
+      return;
+    }
+    if (!moveTargetID) {
+      showToast('Choose a collection first');
+      return;
+    }
+    const request = moveDialog;
+    await runBulkFeedAction(
+      request.mode === 'add' || !request.fromFolderId ? 'add-folder' : 'move-folder',
+      [request.id],
+      moveTargetID,
+      request.fromFolderId
+    );
+    moveDialog = null;
+  }
+
+  function toggleFeedSelection(feedID: number) {
+    selectedFeedIDs = selectedFeedIDs.includes(feedID)
+      ? selectedFeedIDs.filter((id) => id !== feedID)
+      : [...selectedFeedIDs, feedID];
+  }
+
+  function setFeedSelectionMode(enabled: boolean) {
+    feedSelectionMode = enabled;
+    if (!enabled) selectedFeedIDs = [];
+  }
+
+  async function runBulkFeedAction(
+    action: 'enable' | 'disable' | 'add-folder' | 'remove-folder' | 'move-folder',
+    feedIDs = selectedFeedIDs,
+    folderID = bulkFolderID,
+    fromFolderID = feedManagerFolderID
+  ) {
+    if (!feedIDs.length) return;
+    if (
+      (action === 'add-folder' || action === 'remove-folder' || action === 'move-folder') &&
+      !folderID
+    ) {
+      showToast('Choose a collection first');
+      return;
+    }
+    managerBusy = true;
+    try {
+      await api.bulkFeeds({
+        feedIds: feedIDs,
+        action,
+        folderId: folderID || undefined,
+        fromFolderId: fromFolderID || undefined
+      });
+      await loadBootstrap();
+      if (feedIDs === selectedFeedIDs) {
+        selectedFeedIDs = [];
+        feedSelectionMode = false;
+      }
+      showToast(`${feedIDs.length} feed${feedIDs.length === 1 ? '' : 's'} updated`);
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+    }
+  }
+
+  function startFeedDrag(feedID: number, fromFolderId: number | undefined, event: DragEvent) {
+    draggingFolderID = 0;
+    feedDropTargetFolderID = 0;
+    draggingFeed = { id: feedID, fromFolderId };
+    event.dataTransfer?.setData('text/plain', `feed:${feedID}`);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  }
+
+  function canDropFeedOnFolder(folderID: number) {
+    if (!draggingFeed || draggingFeed.fromFolderId === folderID) return false;
+    if ((draggingFeed.fromFolderId ?? 0) > 0) return true;
+    const feed = data?.feeds.find((candidate) => candidate.id === draggingFeed?.id);
+    return Boolean(feed && !feed.folderIds.includes(folderID));
+  }
+
+  function indicateFeedDropTarget(folderID: number, event: DragEvent) {
+    if (!canDropFeedOnFolder(folderID)) {
+      if (feedDropTargetFolderID === folderID) feedDropTargetFolderID = 0;
+      return false;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    feedDropTargetFolderID = folderID;
+    return true;
+  }
+
+  function leaveFeedDropTarget(folderID: number, event: DragEvent) {
+    const relatedTarget = event.relatedTarget;
+    const currentTarget = event.currentTarget;
+    if (
+      relatedTarget instanceof Node &&
+      currentTarget instanceof Node &&
+      currentTarget.contains(relatedTarget)
+    ) {
+      return;
+    }
+    if (feedDropTargetFolderID === folderID) feedDropTargetFolderID = 0;
+  }
+
+  function endFeedDrag() {
+    draggingFeed = null;
+    feedDropTargetFolderID = 0;
+  }
+
+  async function dropFeedOnFolder(folderID: number, event: DragEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    const dragged = draggingFeed;
+    endFeedDrag();
+    if (!dragged || dragged.fromFolderId === folderID) return;
+    const hasSourceCollection = (dragged.fromFolderId ?? 0) > 0;
+    const isMove = dragged.fromFolderId !== undefined;
+    const action = hasSourceCollection ? 'move-folder' : 'add-folder';
+    managerBusy = true;
+    try {
+      await api.bulkFeeds({
+        feedIds: [dragged.id],
+        action,
+        folderId: folderID,
+        fromFolderId: dragged.fromFolderId
+      });
+      await loadBootstrap();
+      const targetName = folderName(folderID);
+      showToast(`${isMove ? 'Moved' : 'Added'} feed to ${targetName}`, 'Undo', () => {
+        void runBulkFeedAction(
+          hasSourceCollection ? 'move-folder' : 'remove-folder',
+          [dragged.id],
+          hasSourceCollection ? dragged.fromFolderId : folderID,
+          folderID
+        );
+      });
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+    }
+  }
+
+  function siblingFolders(parentID?: number) {
+    return (data?.folders ?? [])
+      .filter((folder) => folder.parentId === parentID)
+      .sort(
+        (a, b) =>
+          a.position - b.position ||
+          a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      );
+  }
+
+  function orderFolders(folders: Folder[]) {
+    const ordered: Folder[] = [];
+    const visit = (parentID?: number) => {
+      const children = folders
+        .filter((folder) => folder.parentId === parentID)
+        .sort(
+          (a, b) =>
+            a.position - b.position ||
+            a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        );
+      for (const child of children) {
+        ordered.push(child);
+        visit(child.id);
+      }
+    };
+    visit();
+    return ordered;
+  }
+
+  $: orderedFolders = orderFolders(allFolders);
+  $: collectionRows = buildCollectionRows(allFolders, collectionExpandedIDs, '');
+  /** For "after" drops, draw the line under the last visible descendant of the target. */
+  $: folderDropLineAfterID = (() => {
+    if (folderDropHint?.kind !== 'after' || !folderDropHint.targetID) return 0;
+    const start = collectionRows.findIndex((row) => row.folder.id === folderDropHint?.targetID);
+    if (start < 0) return 0;
+    const baseDepth = collectionRows[start].depth;
+    let end = start;
+    for (let i = start + 1; i < collectionRows.length; i += 1) {
+      if (collectionRows[i].depth <= baseDepth) break;
+      end = i;
+    }
+    return collectionRows[end].folder.id;
+  })();
+  $: librarySearching = feedManagerSearch.trim().length > 0;
+  $: selectedCollectionName =
+    feedManagerFolderID === 0
+      ? 'All feeds'
+      : feedManagerFolderID === UNFOLDERED_ID
+        ? 'Unfoldered'
+        : folderName(feedManagerFolderID);
+  $: movingFolder =
+    moveDialog?.kind === 'folder'
+      ? (allFolders.find((folder) => folder.id === moveDialog?.id) ?? null)
+      : null;
+  $: movingFeed =
+    moveDialog?.kind === 'feed'
+      ? (allFeeds.find((feed) => feed.id === moveDialog?.id) ?? null)
+      : null;
+  function feedMoveTargets(feed: Feed, mode: 'move' | 'add', fromFolderId?: number): Folder[] {
+    return orderedFolders.filter((folder) =>
+      mode === 'add' ? !feed.folderIds.includes(folder.id) : folder.id !== fromFolderId
+    );
+  }
+  $: moveTargetFolders =
+    moveDialog?.kind === 'folder' && movingFolder
+      ? parentFolderOptions(movingFolder)
+      : moveDialog?.kind === 'feed' && movingFeed
+        ? feedMoveTargets(movingFeed, moveDialog.mode, moveDialog.fromFolderId)
+        : [];
+
+  async function moveFolderInOrder(folder: Folder, direction: -1 | 1) {
+    const siblings = siblingFolders(folder.parentId);
+    const index = siblings.findIndex((item) => item.id === folder.id);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= siblings.length) return;
+    [siblings[index], siblings[target]] = [siblings[target], siblings[index]];
+    await reorderSiblings(
+      folder.parentId,
+      siblings.map((item) => item.id)
+    );
+  }
+
+  function canMoveFolderInOrder(folder: Folder, direction: -1 | 1) {
+    const siblings = siblingFolders(folder.parentId);
+    const index = siblings.findIndex((item) => item.id === folder.id);
+    const target = index + direction;
+    return index >= 0 && target >= 0 && target < siblings.length;
+  }
+
+  async function moveFolderToParent(folder: Folder, targetID?: number) {
+    if (
+      folder.parentId === targetID ||
+      folder.id === targetID ||
+      (targetID && folderIsUnder(targetID, folder.id))
+    ) {
+      return;
+    }
+    const previousParentID = folder.parentId;
+    managerBusy = true;
+    try {
+      await api.patchFolder(folder.id, {
+        name: folder.name,
+        parentId: targetID
+      });
+      await loadBootstrap();
+      if (targetID) {
+        collectionExpandedIDs = collectionExpandedIDs.includes(targetID)
+          ? collectionExpandedIDs
+          : [...collectionExpandedIDs, targetID];
+      }
+      showToast(
+        targetID
+          ? `Moved ${folder.name} into ${folderName(targetID)}`
+          : `Moved ${folder.name} to top level`,
+        'Undo',
+        () => {
+          void api
+            .patchFolder(folder.id, {
+              name: folder.name,
+              parentId: previousParentID
+            })
+            .then(loadBootstrap)
+            .catch((cause) => showToast(message(cause)));
+        }
+      );
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+    }
+  }
+
+  async function reorderSiblings(parentId: number | undefined, orderedIDs: number[]) {
+    managerBusy = true;
+    try {
+      await api.reorderFolders({
+        parentId,
+        folderIds: orderedIDs
+      });
+      await loadBootstrap();
+      showToast('Collection order updated');
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+    }
+  }
+
+  function clearFolderDrag() {
+    draggingFolderID = 0;
+    folderDropHint = null;
+  }
+
+  function canAcceptFolderDrop(targetID: number) {
+    return (
+      draggingFolderID > 0 &&
+      draggingFolderID !== targetID &&
+      !folderIsUnder(targetID, draggingFolderID)
+    );
+  }
+
+  function updateFolderDropFromRow(targetID: number, event: DragEvent) {
+    if (!draggingFolderID) return false;
+    // Keep tree-level root hint from stealing while over a row (even invalid targets).
+    event.stopPropagation();
+    if (!canAcceptFolderDrop(targetID)) {
+      if (
+        folderDropHint &&
+        folderDropHint.kind !== 'root' &&
+        folderDropHint.targetID === targetID
+      ) {
+        folderDropHint = null;
+      }
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+      return false;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const el = event.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    const ratio = (event.clientY - rect.top) / Math.max(rect.height, 1);
+    // Top/bottom edges = insert as sibling before/after; middle = nest into.
+    const edge = 0.28;
+    if (ratio < edge) {
+      folderDropHint = { kind: 'before', targetID };
+    } else if (ratio > 1 - edge) {
+      folderDropHint = { kind: 'after', targetID };
+    } else {
+      folderDropHint = { kind: 'into', targetID };
+    }
+    return true;
+  }
+
+  function updateFolderDropRoot(event: DragEvent) {
+    if (!draggingFolderID) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    folderDropHint = { kind: 'root' };
+  }
+
+  function leaveFolderDropTarget(targetID: number, event: DragEvent) {
+    const relatedTarget = event.relatedTarget;
+    const currentTarget = event.currentTarget;
+    if (
+      relatedTarget instanceof Node &&
+      currentTarget instanceof Node &&
+      currentTarget.contains(relatedTarget)
+    ) {
+      return;
+    }
+    if (
+      folderDropHint &&
+      folderDropHint.kind !== 'root' &&
+      folderDropHint.targetID === targetID
+    ) {
+      folderDropHint = null;
+    }
+  }
+
+  /** Place folder before/after target among target's siblings (reparents if needed). */
+  async function placeFolderBeside(folder: Folder, target: Folder, placement: 'before' | 'after') {
+    const desiredParent = target.parentId;
+    const needsReparent = (folder.parentId ?? undefined) !== (desiredParent ?? undefined);
+    managerBusy = true;
+    try {
+      if (needsReparent) {
+        await api.patchFolder(folder.id, {
+          name: folder.name,
+          parentId: desiredParent
+        });
+      }
+      const siblings = (data?.folders ?? [])
+        .filter(
+          (item) =>
+            item.id !== folder.id &&
+            (desiredParent ? item.parentId === desiredParent : !item.parentId)
+        )
+        .sort(
+          (a, b) =>
+            a.position - b.position ||
+            a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        );
+      const targetIndex = siblings.findIndex((item) => item.id === target.id);
+      if (targetIndex < 0) {
+        await loadBootstrap();
+        return;
+      }
+      const insertAt = placement === 'before' ? targetIndex : targetIndex + 1;
+      const orderedIDs = [
+        ...siblings.slice(0, insertAt).map((item) => item.id),
+        folder.id,
+        ...siblings.slice(insertAt).map((item) => item.id)
+      ];
+      await api.reorderFolders({
+        parentId: desiredParent,
+        folderIds: orderedIDs
+      });
+      await loadBootstrap();
+      showToast(
+        needsReparent
+          ? desiredParent
+            ? `Moved ${folder.name} next to ${target.name}`
+            : `Moved ${folder.name} to top level`
+          : 'Collection order updated'
+      );
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      managerBusy = false;
+    }
+  }
+
+  async function commitFolderDrop(event: DragEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    const hint = folderDropHint;
+    const folder = data?.folders.find((item) => item.id === draggingFolderID);
+    clearFolderDrag();
+    if (!hint || !folder) return;
+
+    if (hint.kind === 'root') {
+      if (!folder.parentId) {
+        const siblings = siblingFolders(undefined).filter((item) => item.id !== folder.id);
+        siblings.push(folder);
+        await reorderSiblings(
+          undefined,
+          siblings.map((item) => item.id)
+        );
+        return;
+      }
+      await moveFolderToParent(folder);
+      return;
+    }
+
+    const target = data?.folders.find((item) => item.id === hint.targetID);
+    if (!target || target.id === folder.id) return;
+
+    if (hint.kind === 'into') {
+      if (folder.parentId === target.id) {
+        // Already a child: move to end of that collection's children.
+        const siblings = siblingFolders(target.id).filter((item) => item.id !== folder.id);
+        siblings.push(folder);
+        await reorderSiblings(
+          target.id,
+          siblings.map((item) => item.id)
+        );
+        return;
+      }
+      await moveFolderToParent(folder, target.id);
+      return;
+    }
+
+    await placeFolderBeside(folder, target, hint.kind);
+  }
+
+  async function dropFolderIntoFolder(targetID: number, event: DragEvent) {
+    // Prefer the live hint from dragover; fall back if dragover never set one.
+    if (!folderDropHint || folderDropHint.kind === 'root' || folderDropHint.targetID !== targetID) {
+      if (canAcceptFolderDrop(targetID)) {
+        folderDropHint = { kind: 'into', targetID };
+      }
+    }
+    await commitFolderDrop(event);
+  }
+
+  async function dropFolderAtRoot(event: DragEvent) {
+    if (!folderDropHint || folderDropHint.kind !== 'root') {
+      folderDropHint = { kind: 'root' };
+    }
+    await commitFolderDrop(event);
   }
 
   async function createLabel(options: { applyToSelected?: boolean } = {}) {
@@ -1020,7 +1704,11 @@
   function resizeSidebar(event: PointerEvent) {
     if (!sidebarResizing) return;
     const width = Math.min(380, Math.max(176, event.clientX));
-    appearance = { ...appearance, sidebarWidth: width, sidebarCollapsed: false };
+    appearance = {
+      ...appearance,
+      sidebarWidth: width,
+      sidebarCollapsed: false
+    };
     sidebarOpen = true;
   }
 
@@ -1111,37 +1799,28 @@
   }
 
   function resetArticleListWidth() {
-    void saveAppearance({ ...appearance, articleListRatio: defaultArticleListRatio });
+    void saveAppearance({
+      ...appearance,
+      articleListRatio: defaultArticleListRatio
+    });
   }
 
   function closePopoversOnOutsidePointer(event: PointerEvent) {
     if (!(event.target instanceof Element)) return;
-    if (
-      viewOptionsOpen &&
-      !event.target.closest('.view-options-trigger, .view-options-popover')
-    ) {
+    if (viewOptionsOpen && !event.target.closest('.view-options-trigger, .view-options-popover')) {
       viewOptionsOpen = false;
     }
-    if (
-      labelMenuOpen &&
-      !event.target.closest('.label-menu-trigger, .label-popover')
-    ) {
+    if (labelMenuOpen && !event.target.closest('.label-menu-trigger, .label-popover')) {
       labelMenuOpen = false;
     }
     if (navMenu && !event.target.closest('.nav-row-menu, .nav-menu-trigger')) {
       navMenu = null;
     }
-    if (
-      feedFolderPickerOpen &&
-      !event.target.closest('.membership-picker.feed-folder-picker')
-    ) {
-      feedFolderPickerOpen = false;
+    if (organizerMenu && !event.target.closest('.organizer-row-menu, .organizer-menu-trigger')) {
+      organizerMenu = null;
     }
-    if (
-      folderAddPickerOpen &&
-      !event.target.closest('.membership-picker.folder-add-picker')
-    ) {
-      folderAddPickerOpen = false;
+    if (feedFolderPickerOpen && !event.target.closest('.membership-picker.feed-folder-picker')) {
+      feedFolderPickerOpen = false;
     }
   }
 
@@ -1245,10 +1924,9 @@
   async function runCleanup() {
     if (!cleanup.enabled || !cleanupPreview?.candidateArticles) return;
     if (
-      !window.confirm(
-        `Permanently delete ${cleanupPreview.candidateArticles} cleanup candidates?`
-      )
-    ) return;
+      !window.confirm(`Permanently delete ${cleanupPreview.candidateArticles} cleanup candidates?`)
+    )
+      return;
     try {
       const result = await api.runCleanup();
       await Promise.all([loadBootstrap(), loadArticles(), previewCleanup()]);
@@ -1294,7 +1972,6 @@
       filterPanelOpen = false;
       navMenu = null;
       feedFolderPickerOpen = false;
-      folderAddPickerOpen = false;
       mobilePane = 'list';
     }
   }
@@ -1357,7 +2034,10 @@
         'day'
       );
     }
-    return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(timestamp);
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric'
+    }).format(timestamp);
   }
 
   function formatBytes(bytes: number) {
@@ -1370,10 +2050,16 @@
     return cause instanceof Error ? cause.message : 'Something went wrong';
   }
 
-  function showToast(value: string) {
+  function showToast(value: string, actionLabel = '', action: (() => void) | null = null) {
     toast = value;
+    toastActionLabel = actionLabel;
+    toastAction = action;
     window.setTimeout(() => {
-      if (toast === value) toast = '';
+      if (toast === value) {
+        toast = '';
+        toastActionLabel = '';
+        toastAction = null;
+      }
     }, 2800);
   }
 </script>
@@ -1435,25 +2121,48 @@
         on:input={onSearch}
       />
       {#if search}
-        <button aria-label="Clear search" on:click={() => { search = ''; loadArticles(); }}>×</button>
+        <button
+          aria-label="Clear search"
+          on:click={() => {
+            search = '';
+            loadArticles();
+          }}>×</button
+        >
       {/if}
     </div>
     <div class="top-actions">
       <button
-        class="icon-button more-button"
-        class:active={moreOpen}
-        title="Library & settings"
-        aria-label="Library and settings"
-        aria-expanded={moreOpen}
+        class="icon-button library-button"
+        class:active={moreOpen && moreTab !== 'settings'}
+        title="Library"
+        aria-label="Open library"
+        aria-expanded={moreOpen && moreTab !== 'settings'}
         aria-haspopup="dialog"
         on:click={() => {
-          if (moreOpen) closeMore();
+          if (moreOpen && moreTab !== 'settings') closeMore();
           else openMore('feeds');
         }}
-        ><svg viewBox="0 0 24 24" aria-hidden="true" class="more-icon">
-          <circle cx="5" cy="12" r="1.75"></circle>
-          <circle cx="12" cy="12" r="1.75"></circle>
-          <circle cx="19" cy="12" r="1.75"></circle>
+        ><svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 5.5h6.5v14H4zM13.5 5.5H20v14h-6.5z"></path>
+          <path d="M7.25 9h0M16.75 9h0"></path>
+        </svg></button
+      >
+      <button
+        class="icon-button settings-shortcut"
+        class:active={moreOpen && moreTab === 'settings'}
+        title="Settings"
+        aria-label="Open settings"
+        aria-expanded={moreOpen && moreTab === 'settings'}
+        aria-haspopup="dialog"
+        on:click={() => {
+          if (moreOpen && moreTab === 'settings') closeMore();
+          else openMore('settings');
+        }}
+        ><svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path
+            d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.5 1a8 8 0 0 0-2-1.2L14 3h-4l-.4 2.7a8 8 0 0 0-2 1.2l-2.5-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.5-1a8 8 0 0 0 2 1.2L10 21h4l.4-2.7a8 8 0 0 0 2-1.2l2.5 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"
+          ></path>
         </svg></button
       >
     </div>
@@ -1469,9 +2178,9 @@
       aria-valuenow={refreshOperation.completed}
     >
       <span
-        style:width={`${refreshOperation.total
-          ? (refreshOperation.completed / refreshOperation.total) * 100
-          : 0}%`}
+        style:width={`${
+          refreshOperation.total ? (refreshOperation.completed / refreshOperation.total) * 100 : 0
+        }%`}
       ></span>
       <small>{refreshOperation.completed}/{refreshOperation.total}</small>
     </div>
@@ -1486,7 +2195,7 @@
     ></button>
   {/if}
 
-  <aside class="sidebar" aria-label="Subscriptions">
+  <aside class="sidebar" aria-label="Collections">
     <nav class="sidebar-primary">
       <button
         class:active={scope.kind === 'all'}
@@ -1504,87 +2213,164 @@
       </button>
     </nav>
 
-    <div class="sidebar-filter">
-      <span aria-hidden="true">⌕</span>
-      <input
-        bind:value={sidebarFilter}
-        placeholder="Filter subscriptions"
-        aria-label="Filter folders and feeds"
-      />
-      {#if sidebarFilter}
-        <button type="button" aria-label="Clear subscription filter" on:click={() => (sidebarFilter = '')}
-          >×</button
-        >
-      {/if}
-    </div>
-
     <div class="sidebar-scroll">
+      <div class="sidebar-filter">
+        <span aria-hidden="true">⌕</span>
+        <input
+          bind:value={sidebarFilter}
+          placeholder="Filter collections"
+          aria-label="Filter collections and feeds"
+        />
+        {#if sidebarFilter}
+          <button
+            type="button"
+            aria-label="Clear collection filter"
+            on:click={() => (sidebarFilter = '')}>×</button
+          >
+        {/if}
+      </div>
       <div class="section-heading">
-        <span>Subscriptions</span>
+        <span>Collections</span>
         <button
-          title="Library & settings"
-          aria-label="Open library and settings"
-          on:click={() => openMore('feeds')}>•••</button
+          title="Manage collections"
+          aria-label="Manage collections"
+          on:click={() => openMore('feeds')}>Manage</button
         >
       </div>
-      <nav class="subscription-tree" aria-label="Folders and feeds">
+      <nav class="subscription-tree" aria-label="Collections and feeds">
         {#each subscriptionNavRows as row, index (row.type === 'feed' ? `feed-${row.feed.id}-${index}` : row.type === 'folder' ? `folder-${row.id}` : 'unfoldered')}
           {#if row.type === 'folder'}
+            {#if folderDropHint?.kind === 'before' && folderDropHint.targetID === row.id}
+              <div
+                class="collection-drop-line nav-drop-line"
+                style:--depth={row.depth}
+                aria-hidden="true"
+              >
+                <span class="collection-drop-line-dot"></span>
+                <span class="collection-drop-line-bar"></span>
+              </div>
+            {/if}
             <div
               class="tree-row has-menu"
+              role="group"
+              aria-label={row.name}
               class:menu-open={navMenu?.kind === 'folder' && navMenu.id === row.id}
+              class:feed-drop-target={feedDropTargetFolderID === row.id}
+              class:folder-drop-into={folderDropHint?.kind === 'into' &&
+                folderDropHint.targetID === row.id}
+              class:folder-dragging={draggingFolderID === row.id}
               style:--depth={row.depth}
+              draggable="true"
+              on:dragstart={(event) => {
+                endFeedDrag();
+                folderDropHint = null;
+                draggingFolderID = row.id;
+                event.dataTransfer?.setData('text/plain', `folder:${row.id}`);
+                if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+              }}
+              on:dragend={clearFolderDrag}
+              on:dragover={(event) => {
+                if (draggingFeed) {
+                  indicateFeedDropTarget(row.id, event);
+                } else {
+                  updateFolderDropFromRow(row.id, event);
+                }
+              }}
+              on:dragleave={(event) => {
+                leaveFeedDropTarget(row.id, event);
+                leaveFolderDropTarget(row.id, event);
+              }}
+              on:drop={(event) =>
+                draggingFeed
+                  ? dropFeedOnFolder(row.id, event)
+                  : dropFolderIntoFolder(row.id, event)}
+              on:contextmenu={(event) => toggleNavMenu('folder', row.id, event)}
             >
-              <button
-                type="button"
+              <div
                 class="tree-item tree-folder-item"
                 class:active={scope.kind === 'folder' && scope.id === row.id}
-                aria-expanded={row.expanded}
-                on:click={() => {
-                  closeNavMenu();
-                  activateFolder(row.id, row.name);
-                }}
               >
-                <span class="tree-chevron-icon" aria-hidden="true">
-                  <svg viewBox="0 0 16 16">
-                    {#if row.expanded}
-                      <path d="M4 6.5 L8 10.5 L12 6.5" />
-                    {:else}
-                      <path d="M6.5 4 L10.5 8 L6.5 12" />
-                    {/if}
-                  </svg>
-                </span>
-                <span class="truncate">{row.name}</span>
+                <button
+                  type="button"
+                  class="tree-chevron-button"
+                  title={row.expanded ? `Collapse ${row.name}` : `Expand ${row.name}`}
+                  aria-label={row.expanded ? `Collapse ${row.name}` : `Expand ${row.name}`}
+                  aria-expanded={row.expanded}
+                  on:click={() => {
+                    closeNavMenu();
+                    if (!sidebarFilter.trim()) toggleFolderExpand(row.id);
+                  }}
+                >
+                  <span class="tree-chevron-icon" aria-hidden="true">
+                    <svg viewBox="0 0 16 16">
+                      {#if row.expanded}
+                        <path d="M4 6.5 L8 10.5 L12 6.5" />
+                      {:else}
+                        <path d="M6.5 4 L10.5 8 L6.5 12" />
+                      {/if}
+                    </svg>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="tree-label-button"
+                  on:click={() => {
+                    closeNavMenu();
+                    activateFolder(row.id, row.name);
+                  }}
+                >
+                  <span class="truncate">{row.name}</span>
+                </button>
                 {#if row.unread}<span class="count">{row.unread}</span>{/if}
-              </button>
+              </div>
               <button
                 type="button"
                 class="nav-menu-trigger"
-                title="Folder actions"
+                title="Collection actions"
                 aria-label={`Actions for ${row.name}`}
                 aria-expanded={navMenu?.kind === 'folder' && navMenu.id === row.id}
-                on:click={(event) => toggleNavMenu('folder', row.id, event)}
-                >⋯</button
+                on:click={(event) => toggleNavMenu('folder', row.id, event)}>⋯</button
               >
+              {#if feedDropTargetFolderID === row.id}
+                <span class="feed-drop-indicator" aria-hidden="true">
+                  {draggingFeed?.fromFolderId === undefined ? 'Add here' : 'Move here'}
+                </span>
+              {/if}
+              {#if folderDropHint?.kind === 'into' && folderDropHint.targetID === row.id}
+                <span class="feed-drop-indicator folder-drop-into-label" aria-hidden="true"
+                  >Nest here</span
+                >
+              {/if}
               {#if navMenu?.kind === 'folder' && navMenu.id === row.id}
-                <div class="nav-row-menu" role="menu">
+                <div class="nav-row-menu" role="menu" tabindex="-1" on:keydown={navigateNavMenu}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => manageFolderInLibrary(row.id)}>Manage collection…</button
+                  >
                   <button
                     type="button"
                     role="menuitem"
                     on:click={() => {
                       closeNavMenu();
-                      void chooseScope({ kind: 'folder', id: row.id, title: row.name });
-                    }}>Open</button
+                      void refreshScope({ folderId: row.id });
+                    }}>Refresh now</button
                   >
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => manageFolderInLibrary(row.id, false)}>Manage…</button
+                    on:click={() => {
+                      closeNavMenu();
+                      void markArticlesRead({ folderId: row.id });
+                    }}>Mark all read</button
                   >
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => manageFolderInLibrary(row.id, true)}>Add feeds…</button
+                    on:click={() => {
+                      closeNavMenu();
+                      openAddFeed(row.id);
+                    }}>Add new feed here…</button
                   >
                   <button
                     type="button"
@@ -1593,46 +2379,112 @@
                     on:click={() => {
                       closeNavMenu();
                       void deleteFolder(row.id, row.name);
-                    }}>Delete folder…</button
+                    }}>Delete collection…</button
                   >
                 </div>
               {/if}
             </div>
+            {#if folderDropHint?.kind === 'after' && navFolderDropAfterIndex === index}
+              <div
+                class="collection-drop-line nav-drop-line"
+                style:--depth={navFolderDropLineDepth}
+                aria-hidden="true"
+              >
+                <span class="collection-drop-line-dot"></span>
+                <span class="collection-drop-line-bar"></span>
+              </div>
+            {/if}
           {:else if row.type === 'unfoldered'}
             <div class="tree-row" style:--depth={row.depth}>
-              <button
-                type="button"
-                class="tree-item tree-folder-item"
-                aria-expanded={row.expanded}
-                aria-label={row.expanded ? 'Collapse Unfoldered' : 'Expand Unfoldered'}
-                disabled={Boolean(sidebarFilter.trim())}
-                on:click={activateUnfoldered}
-              >
-                <span class="tree-chevron-icon" aria-hidden="true">
-                  <svg viewBox="0 0 16 16">
-                    {#if row.expanded}
-                      <path d="M4 6.5 L8 10.5 L12 6.5" />
-                    {:else}
-                      <path d="M6.5 4 L10.5 8 L6.5 12" />
-                    {/if}
-                  </svg>
-                </span>
-                <span class="truncate">Unfoldered</span>
-                <span class="count">{row.count}</span>
-              </button>
+              <div class="tree-item tree-folder-item" class:active={scope.kind === 'unfoldered'}>
+                <button
+                  type="button"
+                  class="tree-chevron-button"
+                  title={row.expanded ? 'Collapse Unfoldered' : 'Expand Unfoldered'}
+                  aria-label={row.expanded ? 'Collapse Unfoldered' : 'Expand Unfoldered'}
+                  aria-expanded={row.expanded}
+                  on:click={() => {
+                    if (!sidebarFilter.trim()) toggleFolderExpand(UNFOLDERED_ID);
+                  }}
+                >
+                  <span class="tree-chevron-icon" aria-hidden="true">
+                    <svg viewBox="0 0 16 16">
+                      {#if row.expanded}
+                        <path d="M4 6.5 L8 10.5 L12 6.5" />
+                      {:else}
+                        <path d="M6.5 4 L10.5 8 L6.5 12" />
+                      {/if}
+                    </svg>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="tree-label-button"
+                  title={`${row.feedCount} unfoldered feeds`}
+                  on:click={activateUnfoldered}
+                >
+                  <span class="truncate">Unfoldered</span>
+                </button>
+                {#if row.unread}<span class="count">{row.unread}</span>{/if}
+              </div>
             </div>
+            {#if folderDropHint?.kind === 'after' && navFolderDropAfterIndex === index}
+              <div
+                class="collection-drop-line nav-drop-line"
+                style:--depth={navFolderDropLineDepth}
+                aria-hidden="true"
+              >
+                <span class="collection-drop-line-dot"></span>
+                <span class="collection-drop-line-bar"></span>
+              </div>
+            {/if}
           {:else}
             <div
               class="tree-row tree-feed-row has-menu"
-              class:menu-open={navMenu?.kind === 'feed' && navMenu.id === row.feed.id}
+              role="group"
+              aria-label={row.feed.title}
+              class:menu-open={navMenu?.kind === 'feed' &&
+                navMenu.id === row.feed.id &&
+                navMenu.contextId === row.folderId}
               style:--depth={row.depth}
+              draggable="true"
+              on:dragstart={(event) =>
+                startFeedDrag(row.feed.id, row.folderId ?? UNFOLDERED_ID, event)}
+              on:dragend={endFeedDrag}
+              on:dragover={(event) => {
+                // Over a feed under a collection → nest into that collection.
+                if (!draggingFolderID || !row.folderId) return;
+                event.stopPropagation();
+                if (!canAcceptFolderDrop(row.folderId)) {
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+                  return;
+                }
+                event.preventDefault();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+                folderDropHint = { kind: 'into', targetID: row.folderId };
+              }}
+              on:drop={(event) => {
+                if (!draggingFolderID || !row.folderId) return;
+                if (
+                  !folderDropHint ||
+                  folderDropHint.kind === 'root' ||
+                  folderDropHint.targetID !== row.folderId
+                ) {
+                  folderDropHint = { kind: 'into', targetID: row.folderId };
+                }
+                void commitFolderDrop(event);
+              }}
+              on:contextmenu={(event) => toggleNavMenu('feed', row.feed.id, event, row.folderId)}
             >
               <button
                 type="button"
                 class="tree-item tree-feed-item"
                 class:active={scope.kind === 'feed' && scope.id === row.feed.id}
                 class:feed-error={row.feed.consecutiveFailures > 0}
-                title={row.feed.lastError || row.feed.title}
+                class:feed-disabled={!row.feed.enabled}
+                title={row.feed.enabled
+                  ? row.feed.lastError || row.feed.title
+                  : `Disabled · ${row.feed.title}`}
                 on:click={() => {
                   closeNavMenu();
                   void chooseScope({
@@ -1661,24 +2513,14 @@
                 class="nav-menu-trigger"
                 title="Feed actions"
                 aria-label={`Actions for ${row.feed.title}`}
-                aria-expanded={navMenu?.kind === 'feed' && navMenu.id === row.feed.id}
-                on:click={(event) => toggleNavMenu('feed', row.feed.id, event)}
+                aria-expanded={navMenu?.kind === 'feed' &&
+                  navMenu.id === row.feed.id &&
+                  navMenu.contextId === row.folderId}
+                on:click={(event) => toggleNavMenu('feed', row.feed.id, event, row.folderId)}
                 >⋯</button
               >
-              {#if navMenu?.kind === 'feed' && navMenu.id === row.feed.id}
-                <div class="nav-row-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    on:click={() => {
-                      closeNavMenu();
-                      void chooseScope({
-                        kind: 'feed',
-                        id: row.feed.id,
-                        title: row.feed.title
-                      });
-                    }}>Open</button
-                  >
+              {#if navMenu?.kind === 'feed' && navMenu.id === row.feed.id && navMenu.contextId === row.folderId}
+                <div class="nav-row-menu" role="menu" tabindex="-1" on:keydown={navigateNavMenu}>
                   <button
                     type="button"
                     role="menuitem"
@@ -1687,9 +2529,36 @@
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => manageFeedInLibrary(row.feed.id, true)}
-                    >Add to folder…</button
+                    on:click={() => {
+                      closeNavMenu();
+                      void refreshScope({ feedId: row.feed.id });
+                    }}>Refresh now</button
                   >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      closeNavMenu();
+                      void markArticlesRead({ feedId: row.feed.id });
+                    }}>Mark all read</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => manageFeedInLibrary(row.feed.id, true)}
+                    >Organize in collections…</button
+                  >
+                  {#if row.folderId}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => {
+                        const feed = data?.feeds.find((item) => item.id === row.feed.id);
+                        closeNavMenu();
+                        if (feed && row.folderId) removeFeedFromFolder(feed, row.folderId);
+                      }}>Remove from this collection</button
+                    >
+                  {/if}
                   <button
                     type="button"
                     role="menuitem"
@@ -1710,17 +2579,46 @@
                       const feed = data?.feeds.find((item) => item.id === row.feed.id);
                       closeNavMenu();
                       if (feed) void deleteFeed(feed);
-                    }}>Delete…</button
+                    }}>Unsubscribe…</button
                   >
                 </div>
               {/if}
             </div>
+            {#if folderDropHint?.kind === 'after' && navFolderDropAfterIndex === index}
+              <div
+                class="collection-drop-line nav-drop-line"
+                style:--depth={navFolderDropLineDepth}
+                aria-hidden="true"
+              >
+                <span class="collection-drop-line-dot"></span>
+                <span class="collection-drop-line-bar"></span>
+              </div>
+            {/if}
           {/if}
         {:else}
           <p class="sidebar-empty">
-            {sidebarFilter.trim() ? 'No matching subscriptions.' : 'No folders or feeds yet.'}
+            {sidebarFilter.trim() ? 'No matching collections or feeds.' : 'No collections or feeds yet.'}
           </p>
         {/each}
+        {#if draggingFolderID}
+          <div
+            class="collection-root-drop nav-root-drop"
+            class:active={folderDropHint?.kind === 'root'}
+            on:dragover={updateFolderDropRoot}
+            on:drop={dropFolderAtRoot}
+            role="presentation"
+          >
+            {#if folderDropHint?.kind === 'root'}
+              <div class="collection-drop-line collection-drop-line-root" aria-hidden="true">
+                <span class="collection-drop-line-dot"></span>
+                <span class="collection-drop-line-bar"></span>
+              </div>
+              <span>Release to move to top level (end)</span>
+            {:else}
+              <span>Drop at end for top level</span>
+            {/if}
+          </div>
+        {/if}
       </nav>
 
       {#if filteredLabels.length}
@@ -1784,8 +2682,10 @@
     <div class="column-heading">
       <div>
         {#if mobileLayout}
-          <button class="mobile-back" aria-label="Open navigation" on:click={() => (mobilePane = 'nav')}
-            >‹</button
+          <button
+            class="mobile-back"
+            aria-label="Open navigation"
+            on:click={() => (mobilePane = 'nav')}>‹</button
           >
         {/if}
         <h1>{scope.title}</h1>
@@ -1799,8 +2699,11 @@
           disabled={refreshOperation?.status === 'running'}
           on:click={refreshCurrentView}>↻</button
         >
-        <button class="icon-button" title="Mark all read" aria-label="Mark all read" on:click={markScopeRead}
-          >✓</button
+        <button
+          class="icon-button"
+          title="Mark all read"
+          aria-label="Mark all read"
+          on:click={markScopeRead}>✓</button
         >
         <button
           class="icon-button view-options-trigger"
@@ -1841,10 +2744,7 @@
             </label>
             <label>
               <span>Articles</span>
-              <select
-                bind:value={status}
-                on:change={() => loadArticles()}
-              >
+              <select bind:value={status} on:change={() => loadArticles()}>
                 <option value="unread">Unread</option>
                 <option value="all">All</option>
                 <option value="read">Read</option>
@@ -1903,13 +2803,15 @@
         <button
           type="button"
           class="filter-icon-button"
-          title={sort === 'newest' ? 'Newest first — click for oldest' : 'Oldest first — click for newest'}
+          title={sort === 'newest'
+            ? 'Newest first — click for oldest'
+            : 'Oldest first — click for newest'}
           aria-label={sort === 'newest' ? 'Sort newest first' : 'Sort oldest first'}
           on:click={() => {
             sort = sort === 'newest' ? 'oldest' : 'newest';
             void loadArticles();
-          }}
-        >{sort === 'newest' ? '↓' : '↑'}</button>
+          }}>{sort === 'newest' ? '↓' : '↑'}</button
+        >
         <button
           type="button"
           class="filter-icon-button"
@@ -1945,7 +2847,9 @@
           <button on:click={() => removeTagFilter(tagID)}>{tagDisplayName(tagID)} ×</button>
         {/each}
         {#if tagFilters.length > 1}
-          <span class="filter-mode-hint">{tagMode === 'any' ? 'any' : tagMode === 'all' ? 'all' : 'none'}</span>
+          <span class="filter-mode-hint"
+            >{tagMode === 'any' ? 'any' : tagMode === 'all' ? 'all' : 'none'}</span
+          >
         {/if}
         <button class="clear-filter" on:click={clearMetadataFilters}>Clear</button>
       </div>
@@ -1953,79 +2857,89 @@
 
     <div class="article-body" class:filter-open={filterPanelOpen}>
       <div class="article-list">
-      {#if loading}
-        {#each Array(7) as _}
-          <div class="article-card skeleton"><i></i><b></b><span></span></div>
-        {/each}
-      {:else if error}
-        <div class="empty-state">
-          <span>!</span>
-          <h2>Couldn’t load articles</h2>
-          <p>{error}</p>
-          <button class="primary" on:click={() => loadArticles()}>Try again</button>
-        </div>
-      {:else if articles.length === 0}
-        <div class="empty-state">
-          <span>○</span>
-          <h2>{search ? 'No matches' : 'You’re all caught up'}</h2>
-          <p>{search ? 'Try a broader search.' : 'A quiet feed is a good feed.'}</p>
-        </div>
-      {:else}
-        {#each articles as article (article.id)}
-          <button
-            class:active={selected?.id === article.id}
-            class:unread={!article.readAt}
-            class="article-card"
-            on:click={() => openArticle(article)}
-          >
-            <span class="unread-dot"></span>
-            <div class="article-meta">
-              {#if appearance.showFeedIcons}
-                <span class="feed-avatar article-feed-avatar" style:--feed-hue={(article.feedId * 47) % 360}>
-                  <span>{feedInitial(article)}</span>
-                  {#if article.feedIconUrl}
-                    <img src={feedIconURL(article.feedId, article.feedIconUrl)} alt="" loading="lazy" on:error={hideBrokenImage} />
-                  {/if}
-                </span>
-              {/if}
-              <strong>{article.feedTitle}</strong>
-              <time>{formatDate(article.publishedAt ?? article.sortAt)}</time>
-            </div>
-            <h2>{article.title || 'Untitled'}</h2>
-            {#if article.summary}<p>{article.summary}</p>{/if}
-            {#if reading.showThumbnails && article.thumbnailUrl}
-              <img
-                class="article-thumbnail"
-                src={article.thumbnailUrl}
-                alt=""
-                loading="lazy"
-                referrerpolicy="no-referrer"
-                on:error={hideBrokenImage}
-              />
-            {/if}
-            {#if article.labelIds.length || article.sourceTags.length}
-              <div class="article-tag-summary">
-                {#each article.labelIds.slice(0, 2) as labelID}
-                  <span class="user-label-chip">#{labelName(labelID)}</span>
-                {/each}
-                {#each article.sourceTags.slice(0, 2) as tag}
-                  <span>{tag.name}</span>
-                {/each}
+        {#if loading}
+          {#each Array(7) as _}
+            <div class="article-card skeleton"><i></i><b></b><span></span></div>
+          {/each}
+        {:else if error}
+          <div class="empty-state">
+            <span>!</span>
+            <h2>Couldn’t load articles</h2>
+            <p>{error}</p>
+            <button class="primary" on:click={() => loadArticles()}>Try again</button>
+          </div>
+        {:else if articles.length === 0}
+          <div class="empty-state">
+            <span>○</span>
+            <h2>{search ? 'No matches' : 'You’re all caught up'}</h2>
+            <p>
+              {search ? 'Try a broader search.' : 'A quiet feed is a good feed.'}
+            </p>
+          </div>
+        {:else}
+          {#each articles as article (article.id)}
+            <button
+              class:active={selected?.id === article.id}
+              class:unread={!article.readAt}
+              class="article-card"
+              on:click={() => openArticle(article)}
+            >
+              <span class="unread-dot"></span>
+              <div class="article-meta">
+                {#if appearance.showFeedIcons}
+                  <span
+                    class="feed-avatar article-feed-avatar"
+                    style:--feed-hue={(article.feedId * 47) % 360}
+                  >
+                    <span>{feedInitial(article)}</span>
+                    {#if article.feedIconUrl}
+                      <img
+                        src={feedIconURL(article.feedId, article.feedIconUrl)}
+                        alt=""
+                        loading="lazy"
+                        on:error={hideBrokenImage}
+                      />
+                    {/if}
+                  </span>
+                {/if}
+                <strong>{article.feedTitle}</strong>
+                <time>{formatDate(article.publishedAt ?? article.sortAt)}</time>
               </div>
-            {/if}
-            <div class="article-foot">
-              <span>{article.author}</span>
-              {#if article.readingTimeMinutes}<span>{article.readingTimeMinutes} min</span>{/if}
-              {#if article.starredAt}<span class="starred">★</span>{/if}
-            </div>
-          </button>
-        {/each}
-        {#if nextCursor}
-          <button class="load-more" disabled={loadingMore} on:click={() => loadArticles(true)}>
-            {loadingMore ? 'Loading…' : 'Load more'}
-          </button>
+              <h2>{article.title || 'Untitled'}</h2>
+              {#if article.summary}<p>{article.summary}</p>{/if}
+              {#if reading.showThumbnails && article.thumbnailUrl}
+                <img
+                  class="article-thumbnail"
+                  src={article.thumbnailUrl}
+                  alt=""
+                  loading="lazy"
+                  referrerpolicy="no-referrer"
+                  on:error={hideBrokenImage}
+                />
+              {/if}
+              {#if article.labelIds.length || article.sourceTags.length}
+                <div class="article-tag-summary">
+                  {#each article.labelIds.slice(0, 2) as labelID}
+                    <span class="user-label-chip">#{labelName(labelID)}</span>
+                  {/each}
+                  {#each article.sourceTags.slice(0, 2) as tag}
+                    <span>{tag.name}</span>
+                  {/each}
+                </div>
+              {/if}
+              <div class="article-foot">
+                <span>{article.author}</span>
+                {#if article.readingTimeMinutes}<span>{article.readingTimeMinutes} min</span>{/if}
+                {#if article.starredAt}<span class="starred">★</span>{/if}
+              </div>
+            </button>
+          {/each}
+          {#if nextCursor}
+            <button class="load-more" disabled={loadingMore} on:click={() => loadArticles(true)}>
+              {loadingMore ? 'Loading…' : 'Load more'}
+            </button>
+          {/if}
         {/if}
-      {/if}
       </div>
 
       {#if filterPanelOpen}
@@ -2059,7 +2973,8 @@
                     class:selected={labelFilter === label.id}
                     on:click={() => setLabelFilter(label.id)}
                   >
-                    <span class="label-dot" style:background={label.color || 'var(--accent)'}></span>
+                    <span class="label-dot" style:background={label.color || 'var(--accent)'}
+                    ></span>
                     <span class="filter-option-name">#{label.name}</span>
                   </button>
                 {/each}
@@ -2072,11 +2987,7 @@
             <div class="filter-control-row">
               <span class="filter-control-label">Match</span>
               <div class="segmented compact-segmented">
-                {#each [
-                  { id: 'any', label: 'Any' },
-                  { id: 'all', label: 'All' },
-                  { id: 'none', label: 'None' }
-                ] as mode}
+                {#each [{ id: 'any', label: 'Any' }, { id: 'all', label: 'All' }, { id: 'none', label: 'None' }] as mode}
                   <button
                     type="button"
                     class:active={tagMode === mode.id}
@@ -2142,8 +3053,10 @@
     {#if selected}
       <div class="reader-toolbar">
         {#if mobileLayout}
-          <button class="mobile-back" aria-label="Back to articles" on:click={() => (mobilePane = 'list')}
-            >‹</button
+          <button
+            class="mobile-back"
+            aria-label="Back to articles"
+            on:click={() => (mobilePane = 'list')}>‹</button
           >
         {:else}
           <span></span>
@@ -2183,7 +3096,9 @@
             rel="noopener noreferrer"
             title="Open original (o)">Original ↗</a
           >
-          <button title="Archive" aria-label="Archive" on:click={() => toggleState('archived')}>⌫</button>
+          <button title="Archive" aria-label="Archive" on:click={() => toggleState('archived')}
+            >⌫</button
+          >
         </div>
         {#if labelMenuOpen}
           <div class="label-popover">
@@ -2223,8 +3138,7 @@
                 type="submit"
                 class="primary"
                 disabled={managerBusy || !newLabelName.trim()}
-                title="Create label and apply to this article"
-                >Add</button
+                title="Create label and apply to this article">Add</button
               >
             </form>
           </div>
@@ -2246,10 +3160,17 @@
         <header>
           <p class="eyebrow">
             {#if appearance.showFeedIcons}
-              <span class="feed-avatar reader-feed-avatar" style:--feed-hue={(selected.feedId * 47) % 360}>
+              <span
+                class="feed-avatar reader-feed-avatar"
+                style:--feed-hue={(selected.feedId * 47) % 360}
+              >
                 <span>{feedInitial(selected)}</span>
                 {#if selected.feedIconUrl}
-                  <img src={feedIconURL(selected.feedId, selected.feedIconUrl)} alt="" on:error={hideBrokenImage} />
+                  <img
+                    src={feedIconURL(selected.feedId, selected.feedIconUrl)}
+                    alt=""
+                    on:error={hideBrokenImage}
+                  />
                 {/if}
               </span>
             {/if}
@@ -2266,8 +3187,13 @@
           </h1>
           <div class="byline">
             {#if selected.author}<span>{selected.author}</span>{/if}
-            <time>{new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(selected.publishedAt ?? selected.sortAt)}</time>
-            {#if selected.readingTimeMinutes}<span>{selected.readingTimeMinutes} min read</span>{/if}
+            <time
+              >{new Intl.DateTimeFormat(undefined, {
+                dateStyle: 'long'
+              }).format(selected.publishedAt ?? selected.sortAt)}</time
+            >
+            {#if selected.readingTimeMinutes}<span>{selected.readingTimeMinutes} min read</span
+              >{/if}
           </div>
         </header>
         <div class="reader-content">
@@ -2282,7 +3208,9 @@
         <footer class="reader-end">
           <span></span>
           <p>End of article</p>
-          <a href={selected.url} target="_blank" rel="noopener noreferrer">View on original site ↗</a>
+          <a href={selected.url} target="_blank" rel="noopener noreferrer"
+            >View on original site ↗</a
+          >
         </footer>
       </article>
     {:else}
@@ -2299,7 +3227,10 @@
 {#if addFeedOpen}
   <dialog open class="modal-backdrop" on:click|self={() => (addFeedOpen = false)}>
     <form class:modal-wide={addMode === 'web'} class="modal" on:submit|preventDefault={addFeed}>
-      <header><h2>Add a feed</h2><button type="button" on:click={() => (addFeedOpen = false)}>×</button></header>
+      <header>
+        <h2>Add a feed</h2>
+        <button type="button" on:click={() => (addFeedOpen = false)}>×</button>
+      </header>
       <div class="mode-switch" aria-label="Feed type">
         <button
           type="button"
@@ -2333,8 +3264,8 @@
       </label>
       {#if addMode === 'web'}
         <p class="modal-note">
-          Turn a static HTML page into a VoidRSS feed. Selectors run against the downloaded
-          HTML; JavaScript-rendered pages are not supported in this first version.
+          Turn a static HTML page into a VoidRSS feed. Selectors run against the downloaded HTML;
+          JavaScript-rendered pages are not supported in this first version.
         </p>
         <div class="selector-grid">
           <label>
@@ -2375,8 +3306,8 @@
           </label>
         </div>
         <p class="selector-help">
-          Use <code>:self</code> when the repeating item is itself the title or link element.
-          Link, image, and time attributes are detected automatically.
+          Use <code>:self</code> when the repeating item is itself the title or link element. Link, image,
+          and time attributes are detected automatically.
         </p>
         <button
           type="button"
@@ -2400,23 +3331,27 @@
           </div>
         {/if}
       {/if}
-      <label>
-        Folder
-        <select bind:value={addFolderID}>
-          <option value={0}>No folder</option>
-          {#each data?.folders ?? [] as folder}
-            <option value={folder.id}>{'—'.repeat(folderDepth(folder.id))} {folder.name}</option>
-          {/each}
-        </select>
-      </label>
+      {#if data?.folders.length}
+        <fieldset class="add-folder-fieldset">
+          <legend>Collections <span>Optional; choose more than one</span></legend>
+          <div class="add-folder-options">
+            {#each orderedFolders as folder}
+              <label style:padding-left={`${8 + folderDepth(folder.id) * 12}px`}>
+                <input
+                  type="checkbox"
+                  checked={addFolderIDs.includes(folder.id)}
+                  on:change={() => toggleAddFolder(folder.id)}
+                />
+                <span>{folder.name}</span>
+              </label>
+            {/each}
+          </div>
+        </fieldset>
+      {/if}
       <footer>
         <button type="button" on:click={() => (addFeedOpen = false)}>Cancel</button>
         <button class="primary" disabled={addBusy}
-          >{addBusy
-            ? 'Adding…'
-            : addMode === 'web'
-              ? 'Create web feed'
-              : 'Add feed'}</button
+          >{addBusy ? 'Adding…' : addMode === 'web' ? 'Create web feed' : 'Add feed'}</button
         >
       </footer>
     </form>
@@ -2427,555 +3362,821 @@
   <div class="drawer-backdrop" role="presentation" on:click={closeMore}></div>
   <aside class="settings-drawer manager-drawer more-drawer" aria-label="Library and settings">
     <header>
-      <div><p>More</p><h2>{moreHeading()}</h2></div>
+      <div>
+        <p>{moreKicker}</p>
+        <h2>{moreTitle}</h2>
+      </div>
       <button on:click={closeMore} aria-label="Close">×</button>
     </header>
     <nav class="manager-tabs more-tabs" aria-label="More sections">
-      {#each [
-        { id: 'feeds', label: 'Feeds' },
-        { id: 'folders', label: 'Folders' },
-        { id: 'labels', label: 'Labels' },
-        { id: 'data', label: 'Data' },
-        { id: 'settings', label: 'Settings' }
-      ] as tab}
-        <button
-          class:active={moreTab === tab.id}
-          on:click={() => (moreTab = tab.id as MoreTab)}>{tab.label}</button
+      {#each [{ id: 'feeds', label: 'Feeds' }, { id: 'labels', label: 'Labels' }, { id: 'data', label: 'Data' }, { id: 'settings', label: 'Settings' }] as tab}
+        <button class:active={moreTab === tab.id} on:click={() => (moreTab = tab.id as MoreTab)}
+          >{tab.label}</button
         >
       {/each}
     </nav>
 
     {#if moreTab === 'feeds'}
-      <section class="manager-list">
-        <div class="manager-heading">
-          <div>
-            <h3>Feeds</h3>
-            <p>
-              {managedFeeds.length}
-              of {data?.feeds.length ?? 0} subscriptions
-            </p>
-          </div>
-          <button class="primary" on:click={() => (addFeedOpen = true)}>Add feed</button>
-        </div>
-        <div class="manager-toolbar">
-          <input
-            class="manager-search"
-            bind:value={feedManagerSearch}
-            placeholder="Search feeds"
-            aria-label="Search feeds"
-          />
-          <select bind:value={feedManagerFilter} aria-label="Filter feeds">
-            <option value="all">All</option>
-            <option value="enabled">Enabled</option>
-            <option value="disabled">Disabled</option>
-            <option value="errors">Errors</option>
-            <option value="unfoldered">Unfoldered</option>
-          </select>
-          <select bind:value={feedManagerSort} aria-label="Sort feeds">
-            <option value="name">Name</option>
-            <option value="unread">Unread</option>
-            <option value="errors">Errors</option>
-          </select>
-        </div>
-        {#each managedFeeds as feed (feed.id)}
-          <div
-            class="manage-row feed-manage-row"
-            class:manage-row-open={expandedFeedID === feed.id}
-            class:feed-error={feed.consecutiveFailures > 0}
-            role="button"
-            tabindex="0"
-            aria-expanded={expandedFeedID === feed.id}
-            on:click={() => toggleExpandFeed(feed.id)}
-            on:keydown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                toggleExpandFeed(feed.id);
-              }
-            }}
-          >
-            <span class="row-chevron" aria-hidden="true"
-              >{expandedFeedID === feed.id ? '▾' : '›'}</span
-            >
-            <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
-              <span>{feedInitial(feed)}</span>
-              {#if appearance.showFeedIcons && feed.iconUrl}
-                <img
-                  src={feedIconURL(feed.id, feed.iconUrl)}
-                  alt=""
-                  loading="lazy"
-                  on:error={hideBrokenImage}
-                />
-              {/if}
-            </span>
-            <div>
-              <strong>{feed.title}</strong>
-              <small
-                >{feed.consecutiveFailures
-                  ? feed.lastError || 'Fetch error'
-                  : feed.url}{feed.webFeed ? ' · Web feed' : ''}</small
+      <section class="manager-list organizer-layout">
+        <aside class="organizer-folder-rail" aria-label="Collections">
+          <div class="organizer-rail-chrome">
+            <div class="collection-views" aria-label="Feed views">
+              <button
+                type="button"
+                class:active={feedManagerFolderID === 0}
+                on:click={() => selectCollection(0)}
+              >
+                <span class="collection-pinned-icon" aria-hidden="true">≡</span>
+                <span>All feeds</span><small>{data?.feeds.length ?? 0}</small>
+              </button>
+              <button
+                type="button"
+                class:active={feedManagerFolderID === UNFOLDERED_ID}
+                on:click={() => selectCollection(UNFOLDERED_ID)}
+              >
+                <span class="collection-pinned-icon" aria-hidden="true">◇</span>
+                <span>Unfoldered</span>
+                <small>{data?.feeds.filter((feed) => !feed.folderIds.length).length ?? 0}</small>
+              </button>
+            </div>
+            <div class="organizer-rail-heading">
+              <span>Collections</span>
+              <button
+                type="button"
+                title="New collection"
+                aria-label="New collection"
+                on:click={() => startCollectionCreate()}>＋</button
               >
             </div>
-            <button
-              class="status-toggle"
-              class:is-off={!feed.enabled}
-              disabled={managerBusy}
-              title={feed.enabled ? 'Disable feed' : 'Enable feed'}
-              aria-pressed={feed.enabled}
-              on:click|stopPropagation={() =>
-                updateFeed(feed, { enabled: !feed.enabled }, { quiet: true })}
-              >{feed.enabled ? 'On' : 'Off'}</button
-            >
-            <button
-              class="danger-button"
-              title="Delete feed"
-              aria-label={`Delete ${feed.title}`}
-              on:click|stopPropagation={() => deleteFeed(feed)}>×</button
-            >
-          </div>
-          {#if expandedFeedID === feed.id}
-            <div class="manage-editor feed-editor">
-              <label
-                >Title
+            {#if collectionCreateOpen && !newFolderParent}
+              <form
+                class="collection-create-row"
+                style:--depth={0}
+                on:submit|preventDefault={createFolder}
+                aria-label="New collection"
+              >
+                <span class="collection-chevron-spacer" aria-hidden="true"></span>
                 <input
-                  value={feed.title}
-                  on:change={(event) =>
-                    updateFeed(feed, {
-                      title: (event.currentTarget as HTMLInputElement).value
-                    })}
+                  id="new-collection-name"
+                  bind:value={newFolderName}
+                  placeholder="New collection"
+                  maxlength="120"
+                  aria-label="New collection name"
+                  on:keydown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      cancelCollectionCreate();
+                    }
+                  }}
                 />
-              </label>
-              <label
-                >Reader extraction
-                <select
-                  value={feed.extractionMode}
-                  on:change={(event) =>
-                    updateFeed(feed, {
-                      extractionMode: (event.currentTarget as HTMLSelectElement).value
-                    })}
+                <button
+                  type="submit"
+                  class="collection-create-confirm"
+                  disabled={managerBusy || !newFolderName.trim()}
+                  aria-label="Create collection"
+                  title="Create">✓</button
                 >
-                  <option value="inherit">Use global setting</option>
-                  <option value="smart">Smart on open</option>
-                  <option value="manual">Manual only</option>
-                  <option value="always">Always when opened</option>
-                  <option value="never">Never</option>
-                </select>
-              </label>
-              {#if feed.webFeed}
-                <div class="web-feed-editor">
-                  <div>
-                    <strong>Web Feed Builder</strong>
-                    <small>CSS selectors used when this page refreshes</small>
-                  </div>
-                  <label>
-                    Item
-                    <input bind:value={feed.webFeed.itemSelector} />
-                  </label>
-                  <label>
-                    Title
-                    <input bind:value={feed.webFeed.titleSelector} />
-                  </label>
-                  <label>
-                    Link
-                    <input bind:value={feed.webFeed.linkSelector} />
-                  </label>
-                  <label>
-                    Content
-                    <input bind:value={feed.webFeed.contentSelector} />
-                  </label>
-                  <label>
-                    Summary
-                    <input bind:value={feed.webFeed.summarySelector} />
-                  </label>
-                  <label>
-                    Date
-                    <input bind:value={feed.webFeed.dateSelector} />
-                  </label>
-                  <label>
-                    Date layout
-                    <input bind:value={feed.webFeed.dateFormat} />
-                  </label>
-                  <label>
-                    Author
-                    <input bind:value={feed.webFeed.authorSelector} />
-                  </label>
-                  <label>
-                    Thumbnail
-                    <input bind:value={feed.webFeed.thumbnailSelector} />
-                  </label>
-                  <div class="web-feed-editor-actions">
-                    <button
-                      type="button"
-                      disabled={managedWebPreviewFeedID === feed.id}
-                      on:click={() => previewManagedWebFeed(feed)}
-                      >{managedWebPreviewFeedID === feed.id ? 'Testing…' : 'Test selectors'}</button
-                    >
-                    <button
-                      type="button"
-                      class="primary"
-                      disabled={managerBusy}
-                      on:click={() => updateFeed(feed, { webFeed: feed.webFeed })}
-                      >Save selectors</button
-                    >
-                  </div>
+                <button
+                  type="button"
+                  class="collection-create-cancel"
+                  on:click={cancelCollectionCreate}
+                  aria-label="Cancel"
+                  title="Cancel">×</button
+                >
+              </form>
+            {/if}
+          </div>
+          <div
+            class="collection-tree"
+            role="tree"
+            tabindex="-1"
+            aria-label="Collections"
+            on:dragover={updateFolderDropRoot}
+            on:drop={dropFolderAtRoot}
+          >
+            {#each collectionRows as row (row.folder.id)}
+              {#if folderDropHint?.kind === 'before' && folderDropHint.targetID === row.folder.id}
+                <div
+                  class="collection-drop-line"
+                  style:--depth={row.depth}
+                  aria-hidden="true"
+                >
+                  <span class="collection-drop-line-dot"></span>
+                  <span class="collection-drop-line-bar"></span>
                 </div>
               {/if}
-              <div class="membership-panel">
-                <div class="membership-panel-heading">
-                  <span>Folders</span>
+              <div
+                class="collection-tree-row"
+                class:active={feedManagerFolderID === row.folder.id}
+                class:feed-drop-target={feedDropTargetFolderID === row.folder.id}
+                class:folder-drop-into={folderDropHint?.kind === 'into' &&
+                  folderDropHint.targetID === row.folder.id}
+                class:folder-dragging={draggingFolderID === row.folder.id}
+                style:--depth={row.depth}
+                role="treeitem"
+                tabindex={feedManagerFolderID === row.folder.id ? 0 : -1}
+                aria-level={row.depth + 1}
+                aria-selected={feedManagerFolderID === row.folder.id}
+                aria-expanded={row.hasChildren ? row.expanded : undefined}
+                draggable="true"
+                on:dragstart={(event) => {
+                  endFeedDrag();
+                  folderDropHint = null;
+                  draggingFolderID = row.folder.id;
+                  event.dataTransfer?.setData('text/plain', `folder:${row.folder.id}`);
+                  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+                }}
+                on:dragend={clearFolderDrag}
+                on:dragover={(event) => {
+                  if (draggingFeed) {
+                    indicateFeedDropTarget(row.folder.id, event);
+                  } else {
+                    updateFolderDropFromRow(row.folder.id, event);
+                  }
+                }}
+                on:dragleave={(event) => {
+                  leaveFeedDropTarget(row.folder.id, event);
+                  leaveFolderDropTarget(row.folder.id, event);
+                }}
+                on:drop={(event) =>
+                  draggingFeed
+                    ? dropFeedOnFolder(row.folder.id, event)
+                    : dropFolderIntoFolder(row.folder.id, event)}
+                on:keydown={(event) => navigateCollectionTree(event, row)}
+                on:contextmenu={(event) => toggleOrganizerMenu('folder', row.folder.id, event)}
+              >
+                {#if row.hasChildren}
                   <button
                     type="button"
-                    class="text-button"
+                    class="collection-chevron"
+                    aria-label={row.expanded
+                      ? `Collapse ${row.folder.name}`
+                      : `Expand ${row.folder.name}`}
+                    on:click|stopPropagation={() => toggleCollection(row.folder.id)}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      {#if row.expanded}
+                        <path d="M4 6.5 L8 10.5 L12 6.5" />
+                      {:else}
+                        <path d="M6.5 4 L10.5 8 L6.5 12" />
+                      {/if}
+                    </svg>
+                  </button>
+                {:else}
+                  <span class="collection-chevron-spacer" aria-hidden="true"></span>
+                {/if}
+                {#if collectionRenameID === row.folder.id}
+                  <input
+                    id={`collection-name-${row.folder.id}`}
+                    class="collection-rename-input"
+                    bind:value={collectionRenameDraft}
+                    maxlength="120"
+                    on:click|stopPropagation
+                    on:keydown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void finishCollectionRename(row.folder);
+                      }
+                      if (event.key === 'Escape') collectionRenameID = 0;
+                    }}
+                    on:blur={() => void finishCollectionRename(row.folder)}
+                  />
+                {:else}
+                  <button
+                    type="button"
+                    class="collection-name"
+                    title={row.folder.name}
+                    on:click={() => selectCollection(row.folder.id)}>{row.folder.name}</button
+                  >
+                {/if}
+                <small>{folderFeedCount(row.folder.id)}</small>
+                <button
+                  type="button"
+                  class="organizer-menu-trigger"
+                  aria-label={`Actions for ${row.folder.name}`}
+                  aria-expanded={organizerMenu?.kind === 'folder' &&
+                    organizerMenu.id === row.folder.id}
+                  on:click={(event) => toggleOrganizerMenu('folder', row.folder.id, event)}
+                  >⋯</button
+                >
+                {#if feedDropTargetFolderID === row.folder.id}
+                  <span class="feed-drop-indicator" aria-hidden="true">
+                    {draggingFeed?.fromFolderId === undefined ? 'Add here' : 'Move here'}
+                  </span>
+                {/if}
+                {#if folderDropHint?.kind === 'into' && folderDropHint.targetID === row.folder.id}
+                  <span class="feed-drop-indicator folder-drop-into-label" aria-hidden="true"
+                    >Nest here</span
+                  >
+                {/if}
+                {#if organizerMenu?.kind === 'folder' && organizerMenu.id === row.folder.id}
+                  <div
+                    class="nav-row-menu organizer-row-menu"
+                    role="menu"
+                    tabindex="-1"
+                    on:keydown={navigateNavMenu}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => {
+                        organizerMenu = null;
+                        closeMore();
+                        void chooseScope({
+                          kind: 'folder',
+                          id: row.folder.id,
+                          title: row.folder.name
+                        });
+                      }}>View articles</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => startCollectionRename(row.folder)}>Rename</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => startCollectionCreate(row.folder.id)}
+                      >New subcollection</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => openMoveFolder(row.folder.id)}>Move to…</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!canMoveFolderInOrder(row.folder, -1)}
+                      on:click={() => {
+                        organizerMenu = null;
+                        void moveFolderInOrder(row.folder, -1);
+                      }}>Move up</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!canMoveFolderInOrder(row.folder, 1)}
+                      on:click={() => {
+                        organizerMenu = null;
+                        void moveFolderInOrder(row.folder, 1);
+                      }}>Move down</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="danger"
+                      on:click={() => {
+                        organizerMenu = null;
+                        void deleteFolder(row.folder.id, row.folder.name);
+                      }}>Delete collection…</button
+                    >
+                  </div>
+                {/if}
+              </div>
+              {#if collectionCreateOpen && newFolderParent === row.folder.id}
+                <form
+                  class="collection-create-row collection-create-inline"
+                  style:--depth={row.depth + 1}
+                  on:submit|preventDefault={createFolder}
+                  aria-label={`New collection in ${row.folder.name}`}
+                >
+                  <span class="collection-chevron-spacer" aria-hidden="true"></span>
+                  <input
+                    id={`new-collection-name-${row.folder.id}`}
+                    bind:value={newFolderName}
+                    placeholder="New collection"
+                    maxlength="120"
+                    aria-label="New collection name"
+                    on:keydown={(event) => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        cancelCollectionCreate();
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    class="collection-create-confirm"
+                    disabled={managerBusy || !newFolderName.trim()}
+                    aria-label="Create collection"
+                    title="Create">✓</button
+                  >
+                  <button
+                    type="button"
+                    class="collection-create-cancel"
+                    on:click={cancelCollectionCreate}
+                    aria-label="Cancel"
+                    title="Cancel">×</button
+                  >
+                </form>
+              {/if}
+              {#if folderDropHint?.kind === 'after' && folderDropLineAfterID === row.folder.id}
+                <div
+                  class="collection-drop-line"
+                  style:--depth={collectionRows.find((r) => r.folder.id === folderDropHint?.targetID)
+                    ?.depth ?? row.depth}
+                  aria-hidden="true"
+                >
+                  <span class="collection-drop-line-dot"></span>
+                  <span class="collection-drop-line-bar"></span>
+                </div>
+              {/if}
+            {:else}
+              <p class="collection-empty">No collections yet.</p>
+            {/each}
+            {#if draggingFolderID}
+              <div
+                class="collection-root-drop"
+                class:active={folderDropHint?.kind === 'root'}
+                on:dragover={updateFolderDropRoot}
+                on:drop={dropFolderAtRoot}
+                role="presentation"
+              >
+                {#if folderDropHint?.kind === 'root'}
+                  <div class="collection-drop-line collection-drop-line-root" aria-hidden="true">
+                    <span class="collection-drop-line-dot"></span>
+                    <span class="collection-drop-line-bar"></span>
+                  </div>
+                  <span>Release to move to top level (end)</span>
+                {:else}
+                  <span>Drop at end for top level</span>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </aside>
+        <div class="organizer-main">
+          <div class="organizer-main-chrome">
+            <div class="manager-heading">
+              <div>
+                <h3>{librarySearching ? 'Search results' : selectedCollectionName}</h3>
+                <p>
+                  {managedFeeds.length}
+                  {managedFeeds.length === 1 ? 'feed' : 'feeds'}{librarySearching
+                    ? ' across all collections'
+                    : ''}
+                </p>
+              </div>
+              <div class="manager-heading-actions">
+                <button
+                  type="button"
+                  class="secondary"
+                  on:click={() => setFeedSelectionMode(!feedSelectionMode)}
+                  >{feedSelectionMode ? 'Done' : 'Select'}</button
+                >
+                <button
+                  class="primary"
+                  on:click={() => openAddFeed(feedManagerFolderID > 0 ? feedManagerFolderID : 0)}
+                  >Add feed</button
+                >
+              </div>
+            </div>
+            <div class="manager-toolbar">
+              <input
+                class="manager-search"
+                bind:value={feedManagerSearch}
+                placeholder="Search feeds"
+                aria-label="Search feeds by title, URL, or error"
+              />
+              <select bind:value={feedManagerFilter} aria-label="Filter feeds">
+                <option value="all">All</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+                <option value="errors">Errors</option>
+                <option value="unfoldered">Unfoldered</option>
+              </select>
+              <select bind:value={feedManagerSort} aria-label="Sort feeds">
+                <option value="name">A–Z</option>
+                <option value="unread">Unread</option>
+                <option value="errors">Errors</option>
+              </select>
+            </div>
+            {#if librarySearching}
+              <div class="library-search-banner" role="status">
+                <span>Searching all feeds</span>
+                <button
+                  type="button"
+                  class="text-button"
+                  on:click={() => {
+                    feedManagerSearch = '';
+                  }}
+                  >Clear search</button
+                >
+              </div>
+            {/if}
+            {#if feedSelectionMode}
+            <div class="bulk-toolbar" aria-label="Bulk feed actions">
+              <span>{selectedFeedIDs.length} selected</span>
+              <button
+                type="button"
+                disabled={!managedFeeds.length}
+                on:click={() => {
+                  selectedFeedIDs =
+                    selectedFeedIDs.length === managedFeeds.length
+                      ? []
+                      : managedFeeds.map((feed) => feed.id);
+                }}
+                >{selectedFeedIDs.length === managedFeeds.length
+                  ? 'Clear all'
+                  : 'Select all'}</button
+              >
+              <select bind:value={bulkFolderID} aria-label="Bulk action collection">
+                <option value={0}>Choose collection…</option>
+                {#each data?.folders ?? [] as folder}
+                  <option value={folder.id}
+                    >{'—'.repeat(folderDepth(folder.id))} {folder.name}</option
+                  >
+                {/each}
+              </select>
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || !bulkFolderID || managerBusy}
+                on:click={() => runBulkFeedAction('add-folder')}>Add to</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length ||
+                  !bulkFolderID ||
+                  feedManagerFolderID === 0 ||
+                  librarySearching ||
+                  managerBusy}
+                title={librarySearching
+                  ? 'Clear search to move memberships within a collection'
+                  : feedManagerFolderID === 0
+                    ? 'Choose a collection before moving memberships'
+                    : 'Move the membership shown in the current collection'}
+                on:click={() => runBulkFeedAction('move-folder')}>Move to</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || !bulkFolderID || managerBusy}
+                on:click={() => runBulkFeedAction('remove-folder')}>Remove from</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || managerBusy}
+                on:click={() => runBulkFeedAction('enable')}>Enable</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || managerBusy}
+                on:click={() => runBulkFeedAction('disable')}>Disable</button
+              >
+            </div>
+          {/if}
+          </div>
+          <div class="organizer-main-scroll">
+          {#each managedFeeds as feed (feed.id)}
+            <div
+              class="manage-row feed-manage-row"
+              class:feed-error={feed.consecutiveFailures > 0}
+              role="group"
+              aria-label={feed.title}
+              draggable={!feedSelectionMode}
+              on:dragstart={(event) =>
+                startFeedDrag(
+                  feed.id,
+                  !librarySearching && feedManagerFolderID !== 0
+                    ? feedManagerFolderID
+                    : undefined,
+                  event
+                )}
+              on:dragend={endFeedDrag}
+              on:contextmenu={(event) => toggleOrganizerMenu('feed', feed.id, event)}
+            >
+              {#if feedSelectionMode}
+                <input
+                  class="feed-select"
+                  type="checkbox"
+                  checked={selectedFeedIDs.includes(feed.id)}
+                  aria-label={`Select ${feed.title}`}
+                  on:click|stopPropagation={() => toggleFeedSelection(feed.id)}
+                />
+              {:else}
+                <span class="feed-select-spacer" aria-hidden="true"></span>
+              {/if}
+              <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
+                <span>{feedInitial(feed)}</span>
+                {#if appearance.showFeedIcons && feed.iconUrl}
+                  <img
+                    src={feedIconURL(feed.id, feed.iconUrl)}
+                    alt=""
+                    loading="lazy"
+                    on:error={hideBrokenImage}
+                  />
+                {/if}
+              </span>
+              <div>
+                <strong>{feed.title}</strong>
+                <small
+                  >{feed.consecutiveFailures
+                    ? feed.lastError || 'Fetch error'
+                    : feed.url}{feed.webFeed ? ' · Web feed' : ''}</small
+                >
+                <span class="feed-row-folders" title={feedCollectionLabels(feed)}>
+                  {#if librarySearching || feed.folderIds.length <= 3}
+                    {feedCollectionLabels(feed)}
+                  {:else}
+                    {feed.folderIds
+                      .slice(0, 2)
+                      .map((id) => folderName(id))
+                      .join(' · ')}
+                    +{feed.folderIds.length - 2}
+                  {/if}
+                </span>
+              </div>
+              <button
+                class="status-toggle"
+                class:is-off={!feed.enabled}
+                disabled={managerBusy}
+                title={feed.enabled ? 'Disable feed' : 'Enable feed'}
+                aria-pressed={feed.enabled}
+                on:click|stopPropagation={() =>
+                  updateFeed(feed, { enabled: !feed.enabled }, { quiet: true })}
+                >{feed.enabled ? 'On' : 'Off'}</button
+              >
+              <button
+                type="button"
+                class="organizer-menu-trigger feed-row-menu-trigger"
+                aria-label={`Actions for ${feed.title}`}
+                aria-expanded={organizerMenu?.kind === 'feed' && organizerMenu.id === feed.id}
+                on:click={(event) => toggleOrganizerMenu('feed', feed.id, event)}>⋯</button
+              >
+              {#if organizerMenu?.kind === 'feed' && organizerMenu.id === feed.id}
+                <div
+                  class="nav-row-menu organizer-row-menu feed-organizer-menu"
+                  role="menu"
+                  tabindex="-1"
+                  on:keydown={navigateNavMenu}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
                     on:click={() => {
-                      moreTab = 'folders';
-                    }}>Manage folders</button
+                      organizerMenu = null;
+                      closeMore();
+                      void chooseScope({ kind: 'feed', id: feed.id, title: feed.title });
+                    }}>View articles</button
+                  >
+                  <button type="button" role="menuitem" on:click={() => openFeedEditor(feed.id)}
+                    >Edit feed…</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void refreshScope({ feedId: feed.id });
+                    }}>Refresh now</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void markArticlesRead({ feedId: feed.id });
+                    }}>Mark all read</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void updateFeed(feed, { enabled: !feed.enabled }, { quiet: true });
+                    }}>{feed.enabled ? 'Disable' : 'Enable'}</button
+                  >
+                  {#if !librarySearching && feedManagerFolderID !== 0}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => openMoveFeed(feed.id, 'move')}>Move to…</button
+                    >
+                  {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => openMoveFeed(feed.id, 'add')}>Add to another collection…</button
+                  >
+                  {#if !librarySearching && feedManagerFolderID > 0}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => {
+                        organizerMenu = null;
+                        removeFeedFromFolder(feed, feedManagerFolderID);
+                      }}>Remove from this collection</button
+                    >
+                  {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="danger"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void deleteFeed(feed);
+                    }}>Unsubscribe…</button
                   >
                 </div>
-                {#if feed.folderIds.length}
-                  <div class="membership-chips">
-                    {#each feed.folderIds as folderID}
-                      <span class="membership-chip">
-                        <span style:padding-left={`${folderDepth(folderID) * 4}px`}
-                          >{folderName(folderID)}</span
+              {/if}
+            </div>
+            {#if expandedFeedID === feed.id}
+              <div
+                class="manager-editor-backdrop"
+                role="presentation"
+                on:click|self={closeFeedEditor}
+              >
+                <div
+                  class="manage-editor feed-editor"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={`Edit ${feed.title}`}
+                >
+                  <header class="feed-editor-header">
+                    <div>
+                      <small>Feed settings</small>
+                      <h3>{feed.title}</h3>
+                    </div>
+                    <button type="button" aria-label="Close feed editor" on:click={closeFeedEditor}
+                      >×</button
+                    >
+                  </header>
+                  <label
+                    >Title
+                    <input
+                      value={feed.title}
+                      on:change={(event) =>
+                        updateFeed(feed, {
+                          title: (event.currentTarget as HTMLInputElement).value
+                        })}
+                    />
+                  </label>
+                  <label
+                    >Reader extraction
+                    <select
+                      value={feed.extractionMode}
+                      on:change={(event) =>
+                        updateFeed(feed, {
+                          extractionMode: (event.currentTarget as HTMLSelectElement).value
+                        })}
+                    >
+                      <option value="inherit">Use global setting</option>
+                      <option value="smart">Smart on open</option>
+                      <option value="manual">Manual only</option>
+                      <option value="always">Always when opened</option>
+                      <option value="never">Never</option>
+                    </select>
+                  </label>
+                  {#if feed.webFeed}
+                    <div class="web-feed-editor">
+                      <div>
+                        <strong>Web Feed Builder</strong>
+                        <small>CSS selectors used when this page refreshes</small>
+                      </div>
+                      <label>
+                        Item
+                        <input bind:value={feed.webFeed.itemSelector} />
+                      </label>
+                      <label>
+                        Title
+                        <input bind:value={feed.webFeed.titleSelector} />
+                      </label>
+                      <label>
+                        Link
+                        <input bind:value={feed.webFeed.linkSelector} />
+                      </label>
+                      <label>
+                        Content
+                        <input bind:value={feed.webFeed.contentSelector} />
+                      </label>
+                      <label>
+                        Summary
+                        <input bind:value={feed.webFeed.summarySelector} />
+                      </label>
+                      <label>
+                        Date
+                        <input bind:value={feed.webFeed.dateSelector} />
+                      </label>
+                      <label>
+                        Date layout
+                        <input bind:value={feed.webFeed.dateFormat} />
+                      </label>
+                      <label>
+                        Author
+                        <input bind:value={feed.webFeed.authorSelector} />
+                      </label>
+                      <label>
+                        Thumbnail
+                        <input bind:value={feed.webFeed.thumbnailSelector} />
+                      </label>
+                      <div class="web-feed-editor-actions">
+                        <button
+                          type="button"
+                          disabled={managedWebPreviewFeedID === feed.id}
+                          on:click={() => previewManagedWebFeed(feed)}
+                          >{managedWebPreviewFeedID === feed.id
+                            ? 'Testing…'
+                            : 'Test selectors'}</button
                         >
                         <button
                           type="button"
+                          class="primary"
                           disabled={managerBusy}
-                          aria-label={`Remove from ${folderName(folderID)}`}
-                          on:click={() => removeFeedFromFolder(feed, folderID)}>×</button
+                          on:click={() => updateFeed(feed, { webFeed: feed.webFeed })}
+                          >Save selectors</button
                         >
-                      </span>
-                    {/each}
-                  </div>
-                {:else}
-                  <p class="membership-empty">Not in any folder.</p>
-                {/if}
-                {#if data?.folders.length}
-                  <div class="membership-picker feed-folder-picker">
-                    <input
-                      bind:value={feedFolderAddQuery}
-                      placeholder="Add to folder…"
-                      aria-label="Add this feed to a folder"
-                      aria-expanded={feedFolderPickerOpen}
-                      on:focus={() => (feedFolderPickerOpen = true)}
-                    />
-                    {#if feedFolderPickerOpen}
-                      <ul class="picker-results" role="listbox">
-                        {#each openFeedFolderOptions as folder}
-                          <li>
+                      </div>
+                    </div>
+                  {/if}
+                  <div class="membership-panel">
+                    <div class="membership-panel-heading">
+                      <span>Collections</span>
+                    </div>
+                    {#if feed.folderIds.length}
+                      <div class="membership-chips">
+                        {#each feed.folderIds as folderID}
+                          <span class="membership-chip">
+                            <span style:padding-left={`${folderDepth(folderID) * 4}px`}
+                              >{folderName(folderID)}</span
+                            >
                             <button
                               type="button"
                               disabled={managerBusy}
-                              on:click={() => {
-                                addFeedToFolder(feed, folder.id);
-                                feedFolderAddQuery = '';
-                              }}
+                              aria-label={`Remove from ${folderName(folderID)}`}
+                              on:click={() => removeFeedFromFolder(feed, folderID)}>×</button
                             >
-                              <span style:padding-left={`${folderDepth(folder.id) * 10}px`}
-                                >{folder.name}</span
-                              >
-                              <span class="typeahead-action">Add</span>
-                            </button>
-                          </li>
-                        {:else}
-                          <li class="typeahead-empty">
-                            {feedFolderAddQuery.trim()
-                              ? 'No matching folders'
-                              : 'Already in every folder'}
-                          </li>
+                          </span>
                         {/each}
-                      </ul>
+                      </div>
+                    {:else}
+                      <p class="membership-empty">Not in any collection.</p>
+                    {/if}
+                    {#if data?.folders.length}
+                      <div class="membership-picker feed-folder-picker">
+                        <input
+                          id={`feed-folder-picker-${feed.id}`}
+                          bind:value={feedFolderAddQuery}
+                          placeholder="Add to collection…"
+                          aria-label="Add this feed to a collection"
+                          aria-expanded={feedFolderPickerOpen}
+                          on:focus={() => (feedFolderPickerOpen = true)}
+                        />
+                        {#if feedFolderPickerOpen}
+                          <ul class="picker-results" role="listbox">
+                            {#each openFeedFolderOptions as folder}
+                              <li>
+                                <button
+                                  type="button"
+                                  disabled={managerBusy}
+                                  on:click={() => {
+                                    addFeedToFolder(feed, folder.id);
+                                    feedFolderAddQuery = '';
+                                  }}
+                                >
+                                  <span style:padding-left={`${folderDepth(folder.id) * 10}px`}
+                                    >{folder.name}</span
+                                  >
+                                  <span class="typeahead-action">Add</span>
+                                </button>
+                              </li>
+                            {:else}
+                              <li class="typeahead-empty">
+                                {feedFolderAddQuery.trim()
+                                  ? 'No matching collections'
+                                  : 'Already in every collection'}
+                              </li>
+                            {/each}
+                          </ul>
+                        {/if}
+                      </div>
+                    {:else}
+                      <p class="membership-empty">Create a collection to organize this feed.</p>
                     {/if}
                   </div>
-                {:else}
-                  <p class="membership-empty">Create a folder to organize this feed.</p>
-                {/if}
-              </div>
-            </div>
-          {/if}
-        {:else}
-          <p class="manager-empty">No feeds match this search or filter.</p>
-        {/each}
-      </section>
-    {:else if moreTab === 'folders'}
-      <section class="manager-list">
-        <div class="manager-heading">
-          <div>
-            <h3>Folders</h3>
-            <p>Open a folder to manage members and add feeds</p>
-          </div>
-        </div>
-        <form class="inline-create" on:submit|preventDefault={createFolder}>
-          <input bind:value={newFolderName} placeholder="Folder name" aria-label="Folder name" />
-          <select bind:value={newFolderParent} aria-label="Parent folder">
-            <option value={0}>At top level</option>
-            {#each data?.folders ?? [] as folder}
-              <option value={folder.id}
-                >{'—'.repeat(folderDepth(folder.id))} {folder.name}</option
-              >
-            {/each}
-          </select>
-          <button class="primary" disabled={managerBusy}>Add</button>
-        </form>
-
-        <div
-          class="manage-row folder-manage-row"
-          class:manage-row-open={expandedFolderID === -1}
-          role="button"
-          tabindex="0"
-          aria-expanded={expandedFolderID === -1}
-          on:click={() => toggleExpandFolder(-1)}
-          on:keydown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              toggleExpandFolder(-1);
-            }
-          }}
-        >
-          <span class="row-chevron" aria-hidden="true"
-            >{expandedFolderID === -1 ? '▾' : '›'}</span
-          >
-          <span class="folder-glyph">◇</span>
-          <div>
-            <strong>Unfoldered</strong>
-            <small
-              >{data?.feeds.filter((feed) => feed.folderIds.length === 0).length ?? 0} feeds</small
-            >
-          </div>
-        </div>
-        {#if expandedFolderID === -1}
-          <div class="manage-editor folder-editor unfoldered-editor">
-            <input
-              class="manager-search"
-              bind:value={unfolderedSearch}
-              placeholder="Filter unfoldered feeds"
-              aria-label="Filter unfoldered feeds"
-            />
-            {#each openUnfolderedFeeds as feed (feed.id)}
-              <div class="member-row">
-                <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
-                  <span>{feedInitial(feed)}</span>
-                  {#if appearance.showFeedIcons && feed.iconUrl}
-                    <img
-                      src={feedIconURL(feed.id, feed.iconUrl)}
-                      alt=""
-                      loading="lazy"
-                      on:error={hideBrokenImage}
-                    />
-                  {/if}
-                </span>
-                <div class="member-row-meta">
-                  <strong>{feed.title}</strong>
-                  {#if feed.consecutiveFailures}
-                    <small>{feed.lastError || 'Fetch error'}</small>
-                  {/if}
-                </div>
-                {#if data?.folders.length}
-                  <select
-                    aria-label={`Add ${feed.title} to folder`}
-                    disabled={managerBusy}
-                    value=""
-                    on:change={(event) => {
-                      const value = +(event.currentTarget as HTMLSelectElement).value;
-                      if (value) {
-                        addFeedToFolder(feed, value);
-                        (event.currentTarget as HTMLSelectElement).value = '';
-                      }
-                    }}
-                  >
-                    <option value="" disabled>Add to folder…</option>
-                    {#each data.folders as folder}
-                      <option value={folder.id}
-                        >{'—'.repeat(folderDepth(folder.id))} {folder.name}</option
-                      >
-                    {/each}
-                  </select>
-                {:else}
-                  <small class="muted">Create a folder first</small>
-                {/if}
-              </div>
-            {:else}
-              <p class="membership-empty">
-                {unfolderedSearch.trim()
-                  ? 'No unfoldered feeds match this filter.'
-                  : 'Every feed is in at least one folder.'}
-              </p>
-            {/each}
-          </div>
-        {/if}
-
-        {#each data?.folders ?? [] as folder (folder.id)}
-          <div
-            class="manage-row folder-manage-row"
-            class:manage-row-open={expandedFolderID === folder.id}
-            style:--depth={folderDepth(folder.id)}
-            role="button"
-            tabindex="0"
-            aria-expanded={expandedFolderID === folder.id}
-            on:click={() => toggleExpandFolder(folder.id)}
-            on:keydown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                toggleExpandFolder(folder.id);
-              }
-            }}
-          >
-            <span class="row-chevron" aria-hidden="true"
-              >{expandedFolderID === folder.id ? '▾' : '›'}</span
-            >
-            <span class="folder-glyph">▰</span>
-            <div>
-              <strong>{folder.name}</strong>
-              <small
-                >{folderFeedCount(folder.id)} feeds · {folder.unread} unread</small
-              >
-            </div>
-            <button
-              class="danger-button"
-              title="Delete folder"
-              aria-label={`Delete folder ${folder.name}`}
-              on:click|stopPropagation={() => deleteFolder(folder.id, folder.name)}
-              >×</button
-            >
-          </div>
-          {#if expandedFolderID === folder.id}
-            <div class="manage-editor folder-editor" style:--depth={folderDepth(folder.id)}>
-              <div class="folder-settings">
-                <label
-                  >Name
-                  <input
-                    value={folder.name}
-                    on:change={(event) =>
-                      updateFolder(
-                        folder,
-                        (event.currentTarget as HTMLInputElement).value,
-                        folder.parentId
-                      )}
-                  />
-                </label>
-                <label
-                  >Parent
-                  <select
-                    value={folder.parentId ?? 0}
-                    on:change={(event) =>
-                      updateFolder(
-                        folder,
-                        folder.name,
-                        +(event.currentTarget as HTMLSelectElement).value
-                      )}
-                  >
-                    <option value={0}>Top level</option>
-                    {#each parentFolderOptions(folder) as candidate}
-                      <option value={candidate.id}
-                        >{'—'.repeat(folderDepth(candidate.id))} {candidate.name}</option
-                      >
-                    {/each}
-                  </select>
-                </label>
-              </div>
-
-              <div class="membership-panel">
-                <div class="membership-panel-heading">
-                  <span>In this folder ({folderFeedCount(folder.id)})</span>
-                </div>
-                <input
-                  class="manager-search"
-                  bind:value={folderMemberFilter}
-                  placeholder="Filter members"
-                  aria-label="Filter feeds in this folder"
-                />
-                {#each openFolderMembers as feed (feed.id)}
-                  <div class="member-row">
-                    <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
-                      <span>{feedInitial(feed)}</span>
-                      {#if appearance.showFeedIcons && feed.iconUrl}
-                        <img
-                          src={feedIconURL(feed.id, feed.iconUrl)}
-                          alt=""
-                          loading="lazy"
-                          on:error={hideBrokenImage}
-                        />
-                      {/if}
-                    </span>
-                    <div class="member-row-meta">
-                      <strong>{feed.title}</strong>
-                    </div>
-                    <button
-                      type="button"
-                      class="danger-button"
-                      disabled={managerBusy}
-                      title="Remove from folder"
-                      aria-label={`Remove ${feed.title} from ${folder.name}`}
-                      on:click={() => removeFeedFromFolder(feed, folder.id)}>×</button
+                  <div class="editor-danger-zone">
+                    <button type="button" class="danger-button" on:click={() => deleteFeed(feed)}
+                      >Unsubscribe and delete articles…</button
                     >
                   </div>
-                {:else}
-                  <p class="membership-empty">
-                    {folderMemberFilter.trim()
-                      ? 'No members match this filter.'
-                      : 'No feeds in this folder yet.'}
-                  </p>
-                {/each}
-              </div>
-
-              <div class="membership-panel">
-                <div class="membership-panel-heading">
-                  <span>Add feeds</span>
-                </div>
-                <div class="membership-picker folder-add-picker">
-                  <input
-                    bind:value={folderAddQuery}
-                    placeholder="Add feeds…"
-                    aria-label="Add feeds to this folder"
-                    aria-expanded={folderAddPickerOpen}
-                    on:focus={() => (folderAddPickerOpen = true)}
-                  />
-                  {#if folderAddPickerOpen}
-                    <ul class="picker-results" role="listbox">
-                      {#each openFolderAddVisible as feed (feed.id)}
-                        <li>
-                          <button
-                            type="button"
-                            disabled={managerBusy}
-                            on:click={() => {
-                              addFeedToFolder(feed, folder.id);
-                              folderAddQuery = '';
-                            }}
-                          >
-                            <span class="feed-avatar" style:--feed-hue={(feed.id * 47) % 360}>
-                              <span>{feedInitial(feed)}</span>
-                              {#if appearance.showFeedIcons && feed.iconUrl}
-                                <img
-                                  src={feedIconURL(feed.id, feed.iconUrl)}
-                                  alt=""
-                                  loading="lazy"
-                                  on:error={hideBrokenImage}
-                                />
-                              {/if}
-                            </span>
-                            <span class="typeahead-label">{feed.title}</span>
-                            <span class="typeahead-action">Add</span>
-                          </button>
-                        </li>
-                      {:else}
-                        <li class="typeahead-empty">
-                          {folderAddQuery.trim()
-                            ? 'No matching feeds to add'
-                            : 'Every feed is already in this folder'}
-                        </li>
-                      {/each}
-                    </ul>
-                    {#if openFolderAddAll.length > feedPickerSoftCap}
-                      <p class="typeahead-hint">
-                        Showing first {feedPickerSoftCap} of {openFolderAddAll.length} — refine
-                        your search
-                      </p>
-                    {/if}
-                  {/if}
                 </div>
               </div>
-            </div>
-          {/if}
-        {/each}
+            {/if}
+          {:else}
+            <p class="manager-empty">
+              {librarySearching
+                ? 'No feeds match this search across your library.'
+                : feedManagerFilter !== 'all'
+                  ? 'No feeds match this filter.'
+                  : feedManagerFolderID === UNFOLDERED_ID
+                    ? 'No unfoldered feeds. Use Add feed above to subscribe.'
+                    : feedManagerFolderID > 0
+                      ? 'No feeds in this collection yet. Use Add feed above to subscribe.'
+                      : 'No feeds yet. Use Add feed above to subscribe.'}
+            </p>
+          {/each}
+          </div>
+        </div>
       </section>
     {:else if moreTab === 'labels'}
       <section class="manager-list">
@@ -2985,10 +4186,7 @@
             <p>Organize articles with colored labels</p>
           </div>
         </div>
-        <form
-          class="inline-create label-create"
-          on:submit|preventDefault={() => createLabel()}
-        >
+        <form class="inline-create label-create" on:submit|preventDefault={() => createLabel()}>
           <input
             type="color"
             bind:value={newLabelColor}
@@ -3028,8 +4226,8 @@
           <div>
             <h4>Subscriptions (OPML)</h4>
             <p>
-              Compatible with FreshRSS, Miniflux, and most RSS readers. Imported feeds keep
-              existing articles and gain folder memberships.
+              Compatible with FreshRSS, Miniflux, and most RSS readers. Imported feeds keep existing
+              articles and gain folder memberships.
             </p>
           </div>
           <label class="file-button import-button">
@@ -3060,7 +4258,8 @@
                   <option value={0}>Choose a folder</option>
                   {#each data?.folders ?? [] as folder}
                     <option value={folder.id}
-                      >{'—'.repeat(folderDepth(folder.id))} {folder.name}</option
+                      >{'—'.repeat(folderDepth(folder.id))}
+                      {folder.name}</option
                     >
                   {/each}
                 </select>
@@ -3079,8 +4278,8 @@
             }}>Export OPML</a
           >
           <p class="muted">
-            Folder exports include every child folder recursively. OPML carries subscriptions
-            and folders, but not article state or Web Feed Builder selectors.
+            Folder exports include every child folder recursively. OPML carries subscriptions and
+            folders, but not article state or Web Feed Builder selectors.
           </p>
         </div>
 
@@ -3088,16 +4287,23 @@
           <div>
             <h4>VoidRSS archive</h4>
             <p>
-              A ZIP format for restoring VoidRSS-specific data. It includes a versioned
-              manifest and validates contents before import.
+              A ZIP format for restoring VoidRSS-specific data. It includes a versioned manifest and
+              validates contents before import.
             </p>
           </div>
           <div class="archive-options">
-            <label><input type="checkbox" bind:checked={archiveSubscriptions} /> Subscriptions</label>
+            <label
+              ><input type="checkbox" bind:checked={archiveSubscriptions} /> Subscriptions</label
+            >
             <label><input type="checkbox" bind:checked={archiveSaved} /> Saved articles</label>
-            <label><input type="checkbox" bind:checked={archiveLabelled} /> Labelled articles</label>
-            <label><input type="checkbox" bind:checked={archiveState} /> Read and archived state</label>
-            <label><input type="checkbox" bind:checked={archiveContent} /> Stored article content</label>
+            <label><input type="checkbox" bind:checked={archiveLabelled} /> Labelled articles</label
+            >
+            <label
+              ><input type="checkbox" bind:checked={archiveState} /> Read and archived state</label
+            >
+            <label
+              ><input type="checkbox" bind:checked={archiveContent} /> Stored article content</label
+            >
           </div>
           <a class="export-button" href={archiveExportURL()}>Export VoidRSS archive</a>
           <label class="file-button import-button">
@@ -3110,9 +4316,8 @@
             />
           </label>
           <p class="muted">
-            Saved means articles you marked with the save control. When content is selected,
-            missing saved or labelled articles can be recreated instead of waiting for a feed
-            refresh.
+            Saved means articles you marked with the save control. When content is selected, missing
+            saved or labelled articles can be recreated instead of waiting for a feed refresh.
           </p>
         </div>
       </section>
@@ -3158,8 +4363,7 @@
                 on:change={(event) =>
                   saveAppearance({
                     ...appearance,
-                    uiFont: (event.currentTarget as HTMLSelectElement)
-                      .value as Appearance['uiFont']
+                    uiFont: (event.currentTarget as HTMLSelectElement).value as Appearance['uiFont']
                   })}
               >
                 <option value="system">Inter</option>
@@ -3257,8 +4461,10 @@
                 />
               </label>
               {#if appearance.background}
-                <button type="button" class="settings-text-action danger" on:click={removeBackground}
-                  >Remove</button
+                <button
+                  type="button"
+                  class="settings-text-action danger"
+                  on:click={removeBackground}>Remove</button
                 >
               {/if}
             </div>
@@ -3337,12 +4543,7 @@
             </label>
             <label class="settings-field"
               ><span>Maximum per feed</span>
-              <input
-                type="number"
-                min="1"
-                max="100000"
-                bind:value={cleanup.maxArticlesPerFeed}
-              />
+              <input type="number" min="1" max="100000" bind:value={cleanup.maxArticlesPerFeed} />
             </label>
             <label class="settings-field settings-check"
               ><span>Protect unread</span>
@@ -3358,7 +4559,8 @@
             </label>
           </div>
           <div class="settings-actions settings-actions-row">
-            <button type="button" class="settings-button" on:click={saveCleanup}>Save policy</button>
+            <button type="button" class="settings-button" on:click={saveCleanup}>Save policy</button
+            >
           </div>
           {#if cleanupPreview}
             <div class="settings-summary">
@@ -3384,4 +4586,70 @@
   </aside>
 {/if}
 
-{#if toast}<div class="toast" role="status">{toast}</div>{/if}
+{#if moveDialog}
+  <dialog
+    open
+    class="modal-backdrop organizer-move-backdrop"
+    on:click|self={() => (moveDialog = null)}
+  >
+    <form class="modal organizer-move-modal" on:submit|preventDefault={applyMove}>
+      <header>
+        <div>
+          <small>{moveDialog.kind === 'folder' ? 'Move collection' : 'Organize feed'}</small>
+          <h2>{movingFolder?.name ?? movingFeed?.title ?? 'Move'}</h2>
+        </div>
+        <button type="button" aria-label="Close" on:click={() => (moveDialog = null)}>×</button>
+      </header>
+      <label>
+        Destination
+        <select bind:value={moveTargetID} required>
+          {#if moveDialog.kind === 'folder'}
+            <option value={0}>Top level</option>
+          {:else}
+            <option value={0} disabled>Choose a collection…</option>
+          {/if}
+          {#each moveTargetFolders as folder}
+            <option value={folder.id}
+              >{'—'.repeat(folderDepth(folder.id))}
+              {folder.name}</option
+            >
+          {/each}
+        </select>
+      </label>
+      {#if moveDialog.kind === 'feed' && !moveTargetFolders.length}
+        <p class="modal-note">This feed is already in every available collection.</p>
+      {:else if moveDialog.kind === 'feed' && moveDialog.mode === 'add'}
+        <p class="modal-note">The feed will remain in its existing collections.</p>
+      {:else if moveDialog.kind === 'folder'}
+        <p class="modal-note">Nested collections and feed memberships move with this collection.</p>
+      {/if}
+      <footer>
+        <button type="button" on:click={() => (moveDialog = null)}>Cancel</button>
+        <button
+          class="primary"
+          disabled={managerBusy ||
+            (moveDialog.kind === 'feed' && (!moveTargetID || !moveTargetFolders.length))}
+          >{moveDialog.kind === 'feed' && moveDialog.mode === 'add' ? 'Add' : 'Move'}</button
+        >
+      </footer>
+    </form>
+  </dialog>
+{/if}
+
+{#if toast}
+  <div class="toast" role="status">
+    <span>{toast}</span>
+    {#if toastAction && toastActionLabel}
+      <button
+        type="button"
+        on:click={() => {
+          const action = toastAction;
+          toast = '';
+          toastAction = null;
+          toastActionLabel = '';
+          action?.();
+        }}>{toastActionLabel}</button
+      >
+    {/if}
+  </div>
+{/if}

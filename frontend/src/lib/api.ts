@@ -80,8 +80,24 @@ export const api = {
       folderIds: number[];
       webFeed?: WebFeedDefinition;
     }
-  ) => request<Feed>(`/feeds/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  deleteFeed: (id: number) => request<void>(`/feeds/${id}`, { method: 'DELETE' }),
+  ) =>
+    request<Feed>(`/feeds/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    }),
+  deleteFeed: (id: number) =>
+    request<void>(`/feeds/${id}`, { method: 'DELETE' }),
+  bulkFeeds: (payload: {
+    feedIds: number[];
+    action:
+      'enable' | 'disable' | 'add-folder' | 'remove-folder' | 'move-folder';
+    folderId?: number;
+    fromFolderId?: number;
+  }) =>
+    request<void>('/feeds/bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   refreshFeed: (id: number) =>
     request<RefreshOperation>(`/feeds/${id}/refresh`, { method: 'POST' }),
   startRefresh: (scope: { feedId?: number; folderId?: number }) =>
@@ -94,22 +110,36 @@ export const api = {
       credentials: 'same-origin'
     });
     if (response.status === 204) return null;
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+    if (!response.ok)
+      throw new Error(`${response.status} ${response.statusText}`);
     return response.json() as Promise<RefreshOperation>;
   },
   refreshProgress: (id: string) =>
     request<RefreshOperation>(`/refresh/${encodeURIComponent(id)}`),
   createFolder: (payload: { name: string; parentId?: number }) =>
-    request<Folder>('/folders', { method: 'POST', body: JSON.stringify(payload) }),
+    request<Folder>('/folders', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   patchFolder: (id: number, payload: { name: string; parentId?: number }) =>
     request<void>(`/folders/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload)
     }),
-  deleteFolder: (id: number) => request<void>(`/folders/${id}`, { method: 'DELETE' }),
+  deleteFolder: (id: number) =>
+    request<void>(`/folders/${id}`, { method: 'DELETE' }),
+  reorderFolders: (payload: { parentId?: number; folderIds: number[] }) =>
+    request<void>('/folders/reorder', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   createLabel: (payload: { name: string; color: string }) =>
-    request<Label>('/labels', { method: 'POST', body: JSON.stringify(payload) }),
-  deleteLabel: (id: number) => request<void>(`/labels/${id}`, { method: 'DELETE' }),
+    request<Label>('/labels', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  deleteLabel: (id: number) =>
+    request<void>(`/labels/${id}`, { method: 'DELETE' }),
   importOPML: (file: File) => {
     const form = new FormData();
     form.set('opml', file);
@@ -118,10 +148,7 @@ export const api = {
       skipped: number;
       foldersCreated: number;
       membershipsMerged: number;
-    }>(
-      '/import/opml',
-      { method: 'POST', body: form }
-    );
+    }>('/import/opml', { method: 'POST', body: form });
   },
   importArchive: (file: File) => {
     const form = new FormData();
@@ -140,14 +167,19 @@ export const api = {
     }>('/import/archive', { method: 'POST', body: form });
   },
   putSetting: <T>(group: string, value: T) =>
-    request<T>(`/settings/${group}`, { method: 'PUT', body: JSON.stringify(value) }),
+    request<T>(`/settings/${group}`, {
+      method: 'PUT',
+      body: JSON.stringify(value)
+    }),
   uploadBackground: (file: File) => {
     const form = new FormData();
     form.set('background', file);
-    return request<{ url: string }>('/background', { method: 'POST', body: form });
+    return request<{ url: string }>('/background', {
+      method: 'POST',
+      body: form
+    });
   },
-  deleteBackground: () =>
-    request<void>('/background', { method: 'DELETE' }),
+  deleteBackground: () => request<void>('/background', { method: 'DELETE' }),
   cleanupPreview: () =>
     request<{
       enabled: boolean;

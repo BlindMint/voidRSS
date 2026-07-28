@@ -10,10 +10,18 @@ import (
 
 func (s *Store) Folders(ctx context.Context) ([]Folder, error) {
 	rows, err := s.db.QueryContext(ctx, `
+		WITH RECURSIVE folder_tree(ancestor_id, descendant_id) AS (
+			SELECT id, id FROM folders
+			UNION ALL
+			SELECT ft.ancestor_id, f.id
+			FROM folder_tree ft
+			JOIN folders f ON f.parent_id=ft.descendant_id
+		)
 		SELECT f.id, f.parent_id, f.name, f.position,
 			count(DISTINCT CASE WHEN a.read_at IS NULL THEN a.id END)
 		FROM folders f
-		LEFT JOIN feed_folders ff ON ff.folder_id = f.id
+		LEFT JOIN folder_tree ft ON ft.ancestor_id=f.id
+		LEFT JOIN feed_folders ff ON ff.folder_id=ft.descendant_id
 		LEFT JOIN articles a ON a.feed_id = ff.feed_id
 		GROUP BY f.id
 		ORDER BY f.position, f.name COLLATE NOCASE
@@ -95,14 +103,61 @@ func (s *Store) UpdateFolder(ctx context.Context, id int64, name string, parentI
 }
 
 func (s *Store) DeleteFolder(ctx context.Context, id int64) error {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM folders WHERE id=?", id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var parentID sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT parent_id FROM folders WHERE id=?", id,
+	).Scan(&parentID); err != nil {
+		return err
+	}
+	var parent any
+	if parentID.Valid {
+		parent = parentID.Int64
+	}
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE folders SET parent_id=?, updated_at=? WHERE parent_id=?",
+		parent, nowMS(), id,
+	); err != nil {
+		return fmt.Errorf("reparent child folders: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM folders WHERE id=?", id)
 	if err != nil {
 		return err
 	}
 	if rows, _ := result.RowsAffected(); rows == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return tx.Commit()
+}
+
+func (s *Store) FolderAndDescendantIDs(ctx context.Context, id int64) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		WITH RECURSIVE descendants(id) AS (
+			SELECT id FROM folders WHERE id=?
+			UNION ALL
+			SELECT f.id
+			FROM folders f
+			JOIN descendants d ON f.parent_id=d.id
+		)
+		SELECT id FROM descendants
+	`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]int64, 0)
+	for rows.Next() {
+		var descendantID int64
+		if err := rows.Scan(&descendantID); err != nil {
+			return nil, err
+		}
+		result = append(result, descendantID)
+	}
+	return result, rows.Err()
 }
 
 func (s *Store) Feeds(ctx context.Context) ([]Feed, error) {
@@ -285,6 +340,114 @@ func (s *Store) SetFeedFolders(ctx context.Context, feedID int64, folderIDs []in
 			"INSERT INTO feed_folders(feed_id, folder_id) VALUES (?, ?)", feedID, folderID,
 		); err != nil {
 			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) BulkUpdateFeedFolders(
+	ctx context.Context,
+	feedIDs []int64,
+	action string,
+	folderID int64,
+	fromFolderID int64,
+) error {
+	ids := uniqueIDs(feedIDs)
+	if len(ids) == 0 {
+		return errors.New("at least one feed is required")
+	}
+	if folderID <= 0 {
+		return errors.New("a target folder is required")
+	}
+	if action != "add" && action != "remove" && action != "move" {
+		return errors.New("invalid folder membership action")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, feedID := range ids {
+		switch action {
+		case "add":
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO feed_folders(feed_id, folder_id)
+				VALUES (?, ?)
+				ON CONFLICT(feed_id, folder_id) DO NOTHING
+			`, feedID, folderID)
+		case "remove":
+			_, err = tx.ExecContext(ctx,
+				"DELETE FROM feed_folders WHERE feed_id=? AND folder_id=?",
+				feedID, folderID,
+			)
+		case "move":
+			if fromFolderID > 0 {
+				if _, err = tx.ExecContext(ctx,
+					"DELETE FROM feed_folders WHERE feed_id=? AND folder_id=?",
+					feedID, fromFolderID,
+				); err != nil {
+					return err
+				}
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO feed_folders(feed_id, folder_id)
+				VALUES (?, ?)
+				ON CONFLICT(feed_id, folder_id) DO NOTHING
+			`, feedID, folderID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) BulkSetFeedsEnabled(ctx context.Context, feedIDs []int64, enabled bool) error {
+	ids := uniqueIDs(feedIDs)
+	if len(ids) == 0 {
+		return errors.New("at least one feed is required")
+	}
+	enabledValue := 0
+	if enabled {
+		enabledValue = 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, feedID := range ids {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE feeds SET enabled=?, updated_at=? WHERE id=?",
+			enabledValue, nowMS(), feedID,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReorderFolders(ctx context.Context, parentID *int64, folderIDs []int64) error {
+	ids := uniqueIDs(folderIDs)
+	if len(ids) == 0 {
+		return errors.New("at least one folder is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for position, folderID := range ids {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE folders
+			SET position=?, updated_at=?
+			WHERE id=? AND parent_id IS ?
+		`, position, nowMS(), folderID, parentID)
+		if err != nil {
+			return err
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			return errors.New("folder order contains an item outside the selected parent")
 		}
 	}
 	return tx.Commit()

@@ -83,6 +83,7 @@ func (s *Server) apiRoutes(router chi.Router) {
 	router.Post("/web-feeds/preview", s.previewWebFeed)
 	router.Patch("/feeds/{feedID}", s.patchFeed)
 	router.Delete("/feeds/{feedID}", s.deleteFeed)
+	router.Post("/feeds/bulk", s.bulkFeeds)
 	router.Post("/feeds/{feedID}/refresh", s.refreshFeed)
 	router.Get("/feeds/{feedID}/icon", s.feedIcon)
 	router.Post("/refresh", s.startRefresh)
@@ -93,6 +94,7 @@ func (s *Server) apiRoutes(router chi.Router) {
 	router.Post("/folders", s.createFolder)
 	router.Patch("/folders/{folderID}", s.patchFolder)
 	router.Delete("/folders/{folderID}", s.deleteFolder)
+	router.Post("/folders/reorder", s.reorderFolders)
 
 	router.Get("/labels", s.listLabels)
 	router.Post("/labels", s.createLabel)

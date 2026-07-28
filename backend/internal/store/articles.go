@@ -70,8 +70,21 @@ func (s *Store) ListArticles(ctx context.Context, query ArticleQuery) ([]Article
 func articleScopeClauses(feedID, folderID, labelID int64, status, search string) (joins, where []string, args []any) {
 	if folderID > 0 {
 		joins = append(joins, "JOIN feed_folders qff ON qff.feed_id=a.feed_id")
-		where = append(where, "qff.folder_id=?")
+		where = append(where, `qff.folder_id IN (
+			WITH RECURSIVE descendants(id) AS (
+				SELECT id FROM folders WHERE id=?
+				UNION ALL
+				SELECT f.id
+				FROM folders f
+				JOIN descendants d ON f.parent_id=d.id
+			)
+			SELECT id FROM descendants
+		)`)
 		args = append(args, folderID)
+	} else if folderID < 0 {
+		where = append(where, `NOT EXISTS (
+			SELECT 1 FROM feed_folders qff WHERE qff.feed_id=a.feed_id
+		)`)
 	}
 	if labelID > 0 {
 		joins = append(joins, "JOIN article_labels qal ON qal.article_id=a.id")
@@ -395,9 +408,24 @@ func (s *Store) MarkAllRead(ctx context.Context, feedID, folderID int64, before 
 		args = append(args, feedID)
 	}
 	if folderID > 0 {
-		where = append(where,
-			"feed_id IN (SELECT feed_id FROM feed_folders WHERE folder_id=?)")
+		where = append(where, `feed_id IN (
+			SELECT feed_id
+			FROM feed_folders
+			WHERE folder_id IN (
+				WITH RECURSIVE descendants(id) AS (
+					SELECT id FROM folders WHERE id=?
+					UNION ALL
+					SELECT f.id
+					FROM folders f
+					JOIN descendants d ON f.parent_id=d.id
+				)
+				SELECT id FROM descendants
+			)
+		)`)
 		args = append(args, folderID)
+	} else if folderID < 0 {
+		where = append(where,
+			"feed_id NOT IN (SELECT feed_id FROM feed_folders)")
 	}
 	args = append([]any{nowMS(), nowMS()}, args...)
 	result, err := s.db.ExecContext(ctx, `

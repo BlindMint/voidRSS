@@ -206,6 +206,152 @@ func TestFolderMembershipMergeAndCycleProtection(t *testing.T) {
 	if err := repository.UpdateFolder(ctx, parent.ID, parent.Name, &child.ID); err == nil {
 		t.Fatal("expected moving a folder into its child to fail")
 	}
+	upsert, err := repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: subscription.ID, ExternalID: "nested-one",
+		URL: "https://example.com/nested-one", Title: "Nested one",
+		ContentHTML: "<p>Nested</p>", PlainText: "Nested", Summary: "Nested",
+		SortAt: 10, FetchedAt: 10, ContentHash: "nested-one",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := repository.ListArticles(ctx, ArticleQuery{
+		FolderID: parent.ID, Status: "unread", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].ID != upsert.ID {
+		t.Fatalf("parent scope should include and deduplicate child articles: %#v", items)
+	}
+	folders, err := repository.Folders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, folder := range folders {
+		if folder.ID == parent.ID && folder.Unread != 1 {
+			t.Fatalf("parent unread count = %d, want 1", folder.Unread)
+		}
+	}
+	descendants, err := repository.FolderAndDescendantIDs(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(descendants) != 2 {
+		t.Fatalf("descendants = %#v, want parent and child", descendants)
+	}
+	if marked, err := repository.MarkAllRead(ctx, 0, parent.ID, 0); err != nil || marked != 1 {
+		t.Fatalf("recursive mark read = %d, err=%v", marked, err)
+	}
+	if err := repository.DeleteFolder(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	folders, err = repository.Folders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].ID != child.ID || folders[0].ParentID != nil {
+		t.Fatalf("deleting parent should preserve and reparent child: %#v", folders)
+	}
+	updated, err = repository.Feed(ctx, subscription.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.FolderIDs) != 1 || updated.FolderIDs[0] != child.ID {
+		t.Fatalf("feed memberships after parent delete: %#v", updated.FolderIDs)
+	}
+}
+
+func TestBulkFeedOrganizationAndFolderOrder(t *testing.T) {
+	t.Parallel()
+	repository, err := Open(filepath.Join(t.TempDir(), "voidrss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repository.Close() })
+	ctx := context.Background()
+	firstFolder, err := repository.CreateFolder(ctx, "First", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondFolder, err := repository.CreateFolder(ctx, "Second", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscription, err := repository.CreateFeed(
+		ctx, "https://example.com/bulk.xml", "Bulk", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.BulkUpdateFeedFolders(
+		ctx, []int64{subscription.ID}, "add", firstFolder.ID, 0,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.BulkUpdateFeedFolders(
+		ctx, []int64{subscription.ID}, "move", secondFolder.ID, firstFolder.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := repository.Feed(ctx, subscription.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.FolderIDs) != 1 || updated.FolderIDs[0] != secondFolder.ID {
+		t.Fatalf("bulk move memberships = %#v", updated.FolderIDs)
+	}
+	if err := repository.BulkSetFeedsEnabled(ctx, []int64{subscription.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = repository.Feed(ctx, subscription.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Enabled {
+		t.Fatal("bulk disable did not update the feed")
+	}
+	if err := repository.ReorderFolders(
+		ctx, nil, []int64{secondFolder.ID, firstFolder.ID},
+	); err != nil {
+		t.Fatal(err)
+	}
+	folders, err := repository.Folders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	positions := map[int64]int{}
+	for _, folder := range folders {
+		positions[folder.ID] = folder.Position
+	}
+	if positions[secondFolder.ID] != 0 || positions[firstFolder.ID] != 1 {
+		t.Fatalf("folder positions = %#v", positions)
+	}
+	if _, err := repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: subscription.ID, ExternalID: "loose",
+		URL: "https://example.com/loose", Title: "Loose",
+		ContentHTML: "<p>Loose</p>", PlainText: "Loose", Summary: "Loose",
+		SortAt: 20, FetchedAt: 20, ContentHash: "loose",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.BulkUpdateFeedFolders(
+		ctx, []int64{subscription.ID}, "remove", secondFolder.ID, 0,
+	); err != nil {
+		t.Fatal(err)
+	}
+	items, err := repository.ListArticles(ctx, ArticleQuery{
+		FolderID: -1, Status: "unread", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].FeedID != subscription.ID {
+		t.Fatalf("unfoldered scope = %#v", items)
+	}
+	if marked, err := repository.MarkAllRead(ctx, 0, -1, 0); err != nil || marked != 1 {
+		t.Fatalf("unfoldered mark read = %d, err=%v", marked, err)
+	}
 }
 
 func TestRefreshOperationProgress(t *testing.T) {

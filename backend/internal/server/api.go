@@ -302,6 +302,57 @@ func (s *Server) deleteFeed(response http.ResponseWriter, request *http.Request)
 	response.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) bulkFeeds(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		FeedIDs      []int64 `json:"feedIds"`
+		Action       string  `json:"action"`
+		FolderID     int64   `json:"folderId"`
+		FromFolderID int64   `json:"fromFolderId"`
+	}
+	if !s.decodeJSON(response, request, &body) {
+		return
+	}
+	if len(body.FeedIDs) == 0 {
+		writeError(response, http.StatusBadRequest, "at least one feed is required")
+		return
+	}
+	validAction := body.Action == "enable" || body.Action == "disable" ||
+		body.Action == "add-folder" || body.Action == "remove-folder" ||
+		body.Action == "move-folder"
+	if !validAction {
+		writeError(response, http.StatusBadRequest, "invalid bulk feed action")
+		return
+	}
+	if strings.HasSuffix(body.Action, "-folder") && body.FolderID <= 0 {
+		writeError(response, http.StatusBadRequest, "a folder is required")
+		return
+	}
+	var err error
+	switch body.Action {
+	case "enable":
+		err = s.store.BulkSetFeedsEnabled(request.Context(), body.FeedIDs, true)
+	case "disable":
+		err = s.store.BulkSetFeedsEnabled(request.Context(), body.FeedIDs, false)
+	case "add-folder":
+		err = s.store.BulkUpdateFeedFolders(
+			request.Context(), body.FeedIDs, "add", body.FolderID, 0,
+		)
+	case "remove-folder":
+		err = s.store.BulkUpdateFeedFolders(
+			request.Context(), body.FeedIDs, "remove", body.FolderID, 0,
+		)
+	case "move-folder":
+		err = s.store.BulkUpdateFeedFolders(
+			request.Context(), body.FeedIDs, "move", body.FolderID, body.FromFolderID,
+		)
+	}
+	if err != nil {
+		handleStoreError(response, err)
+		return
+	}
+	response.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) refreshFeed(response http.ResponseWriter, request *http.Request) {
 	id, ok := s.parseID(response, request, "feedID")
 	if !ok {
@@ -373,6 +424,25 @@ func (s *Server) deleteFolder(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	if err := s.store.DeleteFolder(request.Context(), id); err != nil {
+		handleStoreError(response, err)
+		return
+	}
+	response.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) reorderFolders(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		ParentID  *int64  `json:"parentId"`
+		FolderIDs []int64 `json:"folderIds"`
+	}
+	if !s.decodeJSON(response, request, &body) {
+		return
+	}
+	if len(body.FolderIDs) == 0 {
+		writeError(response, http.StatusBadRequest, "at least one folder is required")
+		return
+	}
+	if err := s.store.ReorderFolders(request.Context(), body.ParentID, body.FolderIDs); err != nil {
 		handleStoreError(response, err)
 		return
 	}

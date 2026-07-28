@@ -3,6 +3,7 @@ export type TreeFolder = {
   parentId?: number;
   name: string;
   unread: number;
+  position: number;
 };
 
 export type TreeFeed = {
@@ -14,6 +15,7 @@ export type TreeFeed = {
   unread: number;
   consecutiveFailures: number;
   iconUrl: string;
+  enabled: boolean;
 };
 
 export type NavRow =
@@ -29,13 +31,22 @@ export type NavRow =
       type: 'unfoldered';
       depth: number;
       expanded: boolean;
-      count: number;
+      unread: number;
+      feedCount: number;
     }
   | {
       type: 'feed';
       feed: TreeFeed;
       depth: number;
+      folderId?: number;
     };
+
+export type CollectionRow = {
+  folder: TreeFolder;
+  depth: number;
+  expanded: boolean;
+  hasChildren: boolean;
+};
 
 export const UNFOLDERED_ID = -1;
 
@@ -79,22 +90,77 @@ export function folderNameMatches(name: string, query: string): boolean {
   return name.toLowerCase().includes(q);
 }
 
-function childFolders(folders: TreeFolder[], parentId: number | null): TreeFolder[] {
+function childFolders(
+  folders: TreeFolder[],
+  parentId: number | null
+): TreeFolder[] {
   return folders
-    .filter((folder) => (parentId == null ? !folder.parentId : folder.parentId === parentId))
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    .filter((folder) =>
+      parentId == null ? !folder.parentId : folder.parentId === parentId
+    )
+    .sort(
+      (a, b) =>
+        a.position - b.position ||
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    );
+}
+
+/**
+ * Builds the folder-only tree used by the Library collection browser. Searching
+ * keeps matching ancestors visible and expands their paths automatically.
+ */
+export function buildCollectionRows(
+  folders: TreeFolder[],
+  expandedIds: number[],
+  query: string
+): CollectionRow[] {
+  const q = query.trim().toLowerCase();
+  const expanded = new Set(expandedIds);
+  const rows: CollectionRow[] = [];
+  const branchMatches = (folder: TreeFolder): boolean =>
+    folder.name.toLowerCase().includes(q) ||
+    childFolders(folders, folder.id).some(branchMatches);
+
+  const visit = (folder: TreeFolder, depth: number) => {
+    if (q && !branchMatches(folder)) return;
+    const children = childFolders(folders, folder.id);
+    const expandedNow = Boolean(q) || expanded.has(folder.id);
+    rows.push({
+      folder,
+      depth,
+      expanded: expandedNow,
+      hasChildren: children.length > 0
+    });
+    if (!expandedNow) return;
+    for (const child of children) visit(child, depth + 1);
+  };
+
+  for (const root of childFolders(folders, null)) visit(root, 0);
+  return rows;
 }
 
 export function feedsInFolder(feeds: TreeFeed[], folderId: number): TreeFeed[] {
   return feeds
     .filter((feed) => feed.folderIds.includes(folderId))
-    .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+    .sort(
+      (a, b) =>
+        a.title.localeCompare(b.title, undefined, {
+          sensitivity: 'base',
+          numeric: true
+        }) || a.id - b.id
+    );
 }
 
 export function unfolderedFeeds(feeds: TreeFeed[]): TreeFeed[] {
   return feeds
     .filter((feed) => feed.folderIds.length === 0)
-    .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+    .sort(
+      (a, b) =>
+        a.title.localeCompare(b.title, undefined, {
+          sensitivity: 'base',
+          numeric: true
+        }) || a.id - b.id
+    );
 }
 
 /** True if this folder or any nested content matches the filter. */
@@ -108,7 +174,8 @@ export function folderBranchMatches(
   if (!q) return true;
   const folder = folders.find((item) => item.id === folderId);
   if (folder && folderNameMatches(folder.name, q)) return true;
-  if (feedsInFolder(feeds, folderId).some((feed) => feedMatchesQuery(feed, q))) return true;
+  if (feedsInFolder(feeds, folderId).some((feed) => feedMatchesQuery(feed, q)))
+    return true;
   return childFolders(folders, folderId).some((child) =>
     folderBranchMatches(folders, feeds, child.id, q)
   );
@@ -137,12 +204,14 @@ export function buildSubscriptionNavRows(
       (feed) => nameHit || feedMatchesQuery(feed, q)
     );
     // When the folder name matches, show all its feeds under an expanded branch.
-    const feedsToShow = nameHit && q ? feedsInFolder(feeds, folder.id) : matchingFeeds;
+    const feedsToShow =
+      nameHit && q ? feedsInFolder(feeds, folder.id) : matchingFeeds;
     const matchingChildren = childFolders(folders, folder.id).filter((child) =>
       folderBranchMatches(folders, feeds, child.id, q)
     );
     const shouldAutoExpand =
-      Boolean(q) && (nameHit || feedsToShow.length > 0 || matchingChildren.length > 0);
+      Boolean(q) &&
+      (nameHit || feedsToShow.length > 0 || matchingChildren.length > 0);
     const expandedNow = isExpanded(folder.id, shouldAutoExpand);
 
     rows.push({
@@ -160,7 +229,7 @@ export function buildSubscriptionNavRows(
       visitFolder(child, depth + 1);
     }
     for (const feed of feedsToShow) {
-      rows.push({ type: 'feed', feed, depth: depth + 1 });
+      rows.push({ type: 'feed', feed, depth: depth + 1, folderId: folder.id });
     }
   }
 
@@ -173,13 +242,15 @@ export function buildSubscriptionNavRows(
   const unfolderedLabelHit = folderNameMatches('Unfoldered', q);
   if (allLoose.length > 0 && (!q || loose.length > 0 || unfolderedLabelHit)) {
     const feedsToShow = unfolderedLabelHit && q ? allLoose : loose;
-    const shouldAutoExpand = Boolean(q) && (unfolderedLabelHit || feedsToShow.length > 0);
+    const shouldAutoExpand =
+      Boolean(q) && (unfolderedLabelHit || feedsToShow.length > 0);
     const expandedNow = isExpanded(UNFOLDERED_ID, shouldAutoExpand);
     rows.push({
       type: 'unfoldered',
       depth: 0,
       expanded: expandedNow,
-      count: allLoose.length
+      unread: allLoose.reduce((total, feed) => total + feed.unread, 0),
+      feedCount: allLoose.length
     });
     if (expandedNow) {
       for (const feed of feedsToShow) {
@@ -215,6 +286,11 @@ export function expandForScope(
 ): number[] {
   if (scope.kind === 'folder' && scope.id) {
     return expandFolderAncestors(folders, scope.id, expandedIds);
+  }
+  if (scope.kind === 'unfoldered') {
+    return expandedIds.includes(UNFOLDERED_ID)
+      ? expandedIds
+      : [...expandedIds, UNFOLDERED_ID];
   }
   if (scope.kind === 'feed' && scope.id) {
     const feed = feeds.find((item) => item.id === scope.id);
