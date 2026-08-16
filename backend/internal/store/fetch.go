@@ -13,7 +13,7 @@ func (s *Store) DueFeeds(ctx context.Context, limit int) ([]Feed, error) {
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT f.id, f.url, f.self_url, f.site_url, f.title, f.description, f.icon_url,
-			f.enabled, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
+			f.enabled, f.hide_from_all, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
 			f.next_fetch_at, f.consecutive_failures, f.last_error,
 			f.refresh_interval_seconds, f.extraction_mode,
 			(SELECT count(*) FROM articles a WHERE a.feed_id=f.id AND a.read_at IS NULL)

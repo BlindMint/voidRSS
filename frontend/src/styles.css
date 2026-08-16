@@ -572,12 +572,23 @@ button {
   grid-template-columns: 22px minmax(0, 1fr) auto;
   align-items: center;
   width: 100%;
+  min-width: 0;
   min-height: 34px;
   padding: 5px 9px;
+  overflow: hidden;
   border-radius: 6px;
   font-size: 14px;
+  line-height: 1.2;
   text-align: left;
   background: transparent;
+}
+
+.sidebar-primary button > span:nth-child(2),
+.sidebar .label-list button > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-primary button:hover,
@@ -639,12 +650,15 @@ button {
 }
 
 .tree-row {
+  --tree-row-height: 30px;
+  --tree-chevron-size: 28px;
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 26px;
   gap: 0;
-  align-items: center;
-  min-height: 30px;
+  /* Stretch so the hover surface fills the full row height. */
+  align-items: stretch;
+  min-height: var(--tree-row-height);
   padding-left: calc(var(--depth, 0) * 12px);
 }
 
@@ -655,6 +669,7 @@ button {
 
 .nav-menu-trigger {
   display: grid;
+  align-self: center;
   width: 24px;
   height: 24px;
   margin-right: 2px;
@@ -716,42 +731,18 @@ button {
   color: var(--danger);
 }
 
-@media (max-width: 920px) {
-  .tree-row {
-    grid-template-columns: minmax(0, 1fr) 34px;
-    min-height: 36px;
-  }
-
-  .nav-menu-trigger {
-    width: 34px;
-    height: 34px;
-    opacity: 0.55;
-    visibility: visible;
-  }
-
-  .tree-row.has-menu:hover .nav-menu-trigger,
-  .tree-row.menu-open .nav-menu-trigger {
-    opacity: 1;
-  }
-
-  .subscription-tree .tree-item,
-  .subscription-tree .tree-chevron-button,
-  .subscription-tree .tree-label-button {
-    height: 34px;
-    min-height: 34px;
-  }
-}
-
 .subscription-tree .tree-item {
   box-sizing: border-box;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   width: 100%;
   min-width: 0;
-  height: 28px;
-  min-height: 28px;
+  /* Fill the row so hover/active bg matches the full hit target. */
+  height: 100%;
+  min-height: var(--tree-row-height);
   padding: 0 8px 0 2px;
   align-items: center;
+  overflow: hidden;
   border-radius: 6px;
   font-size: 13px;
   line-height: 1.2;
@@ -760,7 +751,7 @@ button {
 }
 
 .subscription-tree .tree-folder-item {
-  grid-template-columns: 28px minmax(0, 1fr) auto;
+  grid-template-columns: var(--tree-chevron-size) minmax(0, 1fr) auto;
   gap: 0;
 }
 
@@ -770,8 +761,10 @@ button {
 
 .subscription-tree .tree-chevron-button,
 .subscription-tree .tree-label-button {
+  box-sizing: border-box;
   min-width: 0;
-  height: 28px;
+  height: 100%;
+  min-height: var(--tree-row-height);
   padding: 0;
   color: inherit;
   text-align: left;
@@ -780,19 +773,21 @@ button {
 
 .subscription-tree .tree-chevron-button {
   display: grid;
-  width: 28px;
+  width: var(--tree-chevron-size);
   place-items: center;
 }
 
 .subscription-tree .tree-label-button {
   display: flex;
   align-items: center;
+  width: 100%;
+  overflow: hidden;
 }
 
 .subscription-tree .tree-chevron-icon {
   display: inline-flex;
-  width: 28px;
-  height: 28px;
+  width: var(--tree-chevron-size);
+  height: var(--tree-chevron-size);
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
@@ -815,9 +810,10 @@ button {
 }
 
 .subscription-tree .tree-feed-item {
+  /* Align feed content under the folder label column (after chevron). */
   grid-template-columns: 18px minmax(0, 1fr) auto;
   gap: 6px;
-  padding-left: 30px;
+  padding-left: calc(var(--tree-chevron-size) + 2px);
   font-size: 12px;
 }
 
@@ -829,7 +825,7 @@ button {
 
 .subscription-tree .tree-item .count {
   flex: 0 0 auto;
-  min-width: unset;
+  min-width: 0;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
@@ -847,6 +843,15 @@ button {
   opacity: 0.52;
 }
 
+.subscription-tree .tree-feed-item.feed-hidden {
+  opacity: 0.68;
+  font-style: italic;
+}
+
+.subscription-tree .tree-feed-item.feed-disabled.feed-hidden {
+  opacity: 0.45;
+}
+
 .subscription-tree .tree-item.active {
   color: var(--accent);
   font-weight: 600;
@@ -855,6 +860,35 @@ button {
 .subscription-tree .tree-item:disabled {
   opacity: 0.65;
   cursor: default;
+}
+
+/* Keep responsive tree sizing after base rules so overrides actually apply. */
+@media (max-width: 920px) {
+  .tree-row {
+    --tree-row-height: 36px;
+    --tree-chevron-size: 32px;
+    grid-template-columns: minmax(0, 1fr) 34px;
+  }
+
+  .nav-menu-trigger {
+    width: 34px;
+    height: 34px;
+    opacity: 0.55;
+    visibility: visible;
+  }
+
+  .tree-row.has-menu:hover .nav-menu-trigger,
+  .tree-row.menu-open .nav-menu-trigger {
+    opacity: 1;
+  }
+
+  .subscription-tree .tree-item {
+    font-size: 14px;
+  }
+
+  .subscription-tree .tree-feed-item {
+    font-size: 13px;
+  }
 }
 
 .sidebar-empty {
@@ -2935,6 +2969,7 @@ kbd {
   align-items: center;
   min-height: 32px;
   padding: 2px 2px 2px calc(2px + var(--depth, 0) * 13px);
+  overflow: hidden;
   border-radius: 6px;
   color: var(--muted);
   font-size: 11px;
@@ -3097,9 +3132,13 @@ kbd {
 }
 
 .collection-name {
-  overflow: hidden;
+  display: block;
+  width: 100%;
+  min-width: 0;
   height: 28px;
+  overflow: hidden;
   font-size: 11px;
+  line-height: 28px;
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3512,6 +3551,26 @@ kbd {
   color: var(--muted);
   font-size: 22px;
   background: transparent;
+}
+
+.manage-editor > label.checkbox-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.manage-editor > label.checkbox-row input[type='checkbox'] {
+  width: auto;
+  margin: 0;
+}
+
+.manage-editor > .field-hint {
+  margin: -6px 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .manage-editor > label {

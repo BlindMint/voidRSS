@@ -16,6 +16,7 @@ export type TreeFeed = {
   consecutiveFailures: number;
   iconUrl: string;
   enabled: boolean;
+  hideFromAll: boolean;
 };
 
 export type NavRow =

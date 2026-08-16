@@ -163,7 +163,7 @@ func (s *Store) FolderAndDescendantIDs(ctx context.Context, id int64) ([]int64, 
 func (s *Store) Feeds(ctx context.Context) ([]Feed, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT f.id, f.url, f.self_url, f.site_url, f.title, f.description, f.icon_url,
-			f.enabled, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
+			f.enabled, f.hide_from_all, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
 			f.next_fetch_at, f.consecutive_failures, f.last_error,
 			f.refresh_interval_seconds, f.extraction_mode,
 			count(DISTINCT CASE WHEN a.read_at IS NULL THEN a.id END)
@@ -206,15 +206,16 @@ type rowScanner interface {
 
 func scanFeed(row rowScanner) (Feed, error) {
 	var item Feed
-	var enabled int
+	var enabled, hideFromAll int
 	var checked, success sql.NullInt64
 	err := row.Scan(
 		&item.ID, &item.URL, &item.SelfURL, &item.SiteURL, &item.Title,
-		&item.Description, &item.IconURL, &enabled, &item.ETag, &item.LastModified,
+		&item.Description, &item.IconURL, &enabled, &hideFromAll, &item.ETag, &item.LastModified,
 		&checked, &success, &item.NextFetchAt, &item.ConsecutiveFailures,
 		&item.LastError, &item.RefreshIntervalSeconds, &item.ExtractionMode, &item.Unread,
 	)
 	item.Enabled = enabled == 1
+	item.HideFromAll = hideFromAll == 1
 	if checked.Valid {
 		item.LastCheckedAt = &checked.Int64
 	}
@@ -227,7 +228,7 @@ func scanFeed(row rowScanner) (Feed, error) {
 func (s *Store) Feed(ctx context.Context, id int64) (Feed, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT f.id, f.url, f.self_url, f.site_url, f.title, f.description, f.icon_url,
-			f.enabled, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
+			f.enabled, f.hide_from_all, f.etag, f.last_modified, f.last_checked_at, f.last_success_at,
 			f.next_fetch_at, f.consecutive_failures, f.last_error,
 			f.refresh_interval_seconds, f.extraction_mode,
 			(SELECT count(*) FROM articles a WHERE a.feed_id=f.id AND a.read_at IS NULL)
@@ -269,7 +270,7 @@ func (s *Store) CreateFeed(ctx context.Context, rawURL, title string, folderIDs 
 }
 
 func (s *Store) UpdateFeed(ctx context.Context, id int64, title string, enabled bool,
-	refreshInterval int, extractionMode string, folderIDs []int64,
+	hideFromAll bool, refreshInterval int, extractionMode string, folderIDs []int64,
 ) error {
 	title = strings.TrimSpace(title)
 	if title == "" || len(title) > 240 {
@@ -287,15 +288,19 @@ func (s *Store) UpdateFeed(ctx context.Context, id int64, title string, enabled 
 	if enabled {
 		enabledInt = 1
 	}
+	hideInt := 0
+	if hideFromAll {
+		hideInt = 1
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `
-		UPDATE feeds SET title=?, enabled=?, refresh_interval_seconds=?,
+		UPDATE feeds SET title=?, enabled=?, hide_from_all=?, refresh_interval_seconds=?,
 			extraction_mode=?, updated_at=? WHERE id=?
-	`, title, enabledInt, refreshInterval, extractionMode, nowMS(), id)
+	`, title, enabledInt, hideInt, refreshInterval, extractionMode, nowMS(), id)
 	if err != nil {
 		return err
 	}
@@ -420,6 +425,31 @@ func (s *Store) BulkSetFeedsEnabled(ctx context.Context, feedIDs []int64, enable
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE feeds SET enabled=?, updated_at=? WHERE id=?",
 			enabledValue, nowMS(), feedID,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) BulkSetFeedsHideFromAll(ctx context.Context, feedIDs []int64, hide bool) error {
+	ids := uniqueIDs(feedIDs)
+	if len(ids) == 0 {
+		return errors.New("at least one feed is required")
+	}
+	hideValue := 0
+	if hide {
+		hideValue = 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, feedID := range ids {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE feeds SET hide_from_all=?, updated_at=? WHERE id=?",
+			hideValue, nowMS(), feedID,
 		); err != nil {
 			return err
 		}

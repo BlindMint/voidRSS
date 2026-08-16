@@ -262,6 +262,118 @@ func TestFolderMembershipMergeAndCycleProtection(t *testing.T) {
 	}
 }
 
+func TestHideFromAllExcludesGlobalStream(t *testing.T) {
+	t.Parallel()
+	repository, err := Open(filepath.Join(t.TempDir(), "voidrss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repository.Close() })
+	ctx := context.Background()
+	folder, err := repository.CreateFolder(ctx, "Noisy", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible, err := repository.CreateFeed(
+		ctx, "https://example.com/visible.xml", "Visible", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, err := repository.CreateFeed(
+		ctx, "https://example.com/hidden.xml", "Hidden", []int64{folder.ID},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpdateFeed(ctx, hidden.ID, hidden.Title, true, true,
+		hidden.RefreshIntervalSeconds, hidden.ExtractionMode, hidden.FolderIDs,
+	); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: visible.ID, ExternalID: "vis-1", Title: "Visible article",
+		SortAt: now, FetchedAt: now, ContentHash: "vis-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hiddenArticle, err := repository.UpsertArticle(ctx, ArticleInput{
+		FeedID: hidden.ID, ExternalID: "hid-1", Title: "Hidden article",
+		SortAt: now + 1, FetchedAt: now + 1, ContentHash: "hid-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allItems, err := repository.ListArticles(ctx, ArticleQuery{Status: "unread", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allItems) != 1 || allItems[0].FeedID != visible.ID {
+		t.Fatalf("All stream should exclude hidden feeds: %#v", allItems)
+	}
+	feedItems, err := repository.ListArticles(ctx, ArticleQuery{
+		FeedID: hidden.ID, Status: "unread", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(feedItems) != 1 || feedItems[0].ID != hiddenArticle.ID {
+		t.Fatalf("feed scope should still list hidden feed: %#v", feedItems)
+	}
+	folderItems, err := repository.ListArticles(ctx, ArticleQuery{
+		FolderID: folder.ID, Status: "unread", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folderItems) != 1 || folderItems[0].ID != hiddenArticle.ID {
+		t.Fatalf("folder scope should still list hidden feed: %#v", folderItems)
+	}
+	if err := repository.SetArticleState(ctx, hiddenArticle.ID, "starred", true); err != nil {
+		t.Fatal(err)
+	}
+	starred, err := repository.ListArticles(ctx, ArticleQuery{Status: "starred", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(starred) != 1 || starred[0].ID != hiddenArticle.ID {
+		t.Fatalf("starred should include hidden feed articles: %#v", starred)
+	}
+	stats, err := repository.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// visible unread only (hidden article is still unread but excluded from All badge)
+	if stats.Unread != 1 {
+		t.Fatalf("stats.Unread = %d, want 1 (exclude hide_from_all)", stats.Unread)
+	}
+	if marked, err := repository.MarkAllRead(ctx, 0, 0, 0); err != nil || marked != 1 {
+		t.Fatalf("global mark read = %d, err=%v (should only mark visible)", marked, err)
+	}
+	// Hidden feed unread remains until marked in its own scope.
+	feedUnread, err := repository.ListArticles(ctx, ArticleQuery{
+		FeedID: hidden.ID, Status: "unread", Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(feedUnread) != 1 {
+		t.Fatalf("hidden feed unread after global mark-read: %#v", feedUnread)
+	}
+	// Bulk show again restores All stream membership.
+	if err := repository.BulkSetFeedsHideFromAll(ctx, []int64{hidden.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := repository.ListArticles(ctx, ArticleQuery{Status: "unread", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restored) != 1 || restored[0].FeedID != hidden.ID {
+		t.Fatalf("after unhide, All should show remaining unread: %#v", restored)
+	}
+}
+
 func TestBulkFeedOrganizationAndFolderOrder(t *testing.T) {
 	t.Parallel()
 	repository, err := Open(filepath.Join(t.TempDir(), "voidrss.db"))

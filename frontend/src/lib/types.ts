@@ -15,6 +15,7 @@ export type Feed = {
   description: string;
   iconUrl: string;
   enabled: boolean;
+  hideFromAll: boolean;
   lastCheckedAt?: number;
   lastSuccessAt?: number;
   nextFetchAt: number;

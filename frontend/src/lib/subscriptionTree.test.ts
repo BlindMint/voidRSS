@@ -24,7 +24,8 @@ const feeds = [
     unread: 2,
     consecutiveFailures: 0,
     iconUrl: '',
-    enabled: true
+    enabled: true,
+    hideFromAll: false
   },
   {
     id: 11,
@@ -35,7 +36,8 @@ const feeds = [
     unread: 0,
     consecutiveFailures: 0,
     iconUrl: '',
-    enabled: true
+    enabled: true,
+    hideFromAll: false
   },
   {
     id: 12,
@@ -46,7 +48,8 @@ const feeds = [
     unread: 1,
     consecutiveFailures: 0,
     iconUrl: '',
-    enabled: true
+    enabled: true,
+    hideFromAll: false
   }
 ];
 

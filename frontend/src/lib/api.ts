@@ -75,6 +75,7 @@ export const api = {
     payload: {
       title: string;
       enabled: boolean;
+      hideFromAll: boolean;
       refreshIntervalSeconds: number;
       extractionMode: string;
       folderIds: number[];
@@ -90,7 +91,13 @@ export const api = {
   bulkFeeds: (payload: {
     feedIds: number[];
     action:
-      'enable' | 'disable' | 'add-folder' | 'remove-folder' | 'move-folder';
+      | 'enable'
+      | 'disable'
+      | 'hide-from-all'
+      | 'show-in-all'
+      | 'add-folder'
+      | 'remove-folder'
+      | 'move-folder';
     folderId?: number;
     fromFolderId?: number;
   }) =>

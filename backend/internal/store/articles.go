@@ -67,6 +67,8 @@ func (s *Store) ListArticles(ctx context.Context, query ArticleQuery) ([]Article
 }
 
 // articleScopeClauses builds shared feed/folder/label/status/search filters (no tag filters).
+// Global "All articles" scopes (no feed/folder/label, not starred, no search) exclude feeds
+// marked hide_from_all. Feed, folder, label, starred, and search scopes ignore the flag.
 func articleScopeClauses(feedID, folderID, labelID int64, status, search string) (joins, where []string, args []any) {
 	if folderID > 0 {
 		joins = append(joins, "JOIN feed_folders qff ON qff.feed_id=a.feed_id")
@@ -111,6 +113,10 @@ func articleScopeClauses(feedID, folderID, labelID int64, status, search string)
 		where = append(where, "a.archived_at IS NOT NULL")
 	default:
 		where = append(where, "a.archived_at IS NULL")
+	}
+	// Exclude muted feeds only from the unscoped "All" stream (including unread/read filters).
+	if feedID == 0 && folderID == 0 && labelID == 0 && search == "" && status != "starred" {
+		where = append(where, "f.hide_from_all=0")
 	}
 	return joins, where, args
 }
@@ -398,7 +404,7 @@ func (s *Store) SetExtractedContent(
 
 func (s *Store) MarkAllRead(ctx context.Context, feedID, folderID int64, before int64) (int64, error) {
 	where := []string{"read_at IS NULL"}
-	args := make([]any, 0, 3)
+	args := make([]any, 0, 4)
 	if before > 0 {
 		where = append(where, "sort_at<=?")
 		args = append(args, before)
@@ -426,6 +432,10 @@ func (s *Store) MarkAllRead(ctx context.Context, feedID, folderID int64, before 
 	} else if folderID < 0 {
 		where = append(where,
 			"feed_id NOT IN (SELECT feed_id FROM feed_folders)")
+	}
+	// Mark-all-read on the global All stream should match ListArticles (skip hide_from_all).
+	if feedID == 0 && folderID == 0 {
+		where = append(where, `feed_id IN (SELECT id FROM feeds WHERE hide_from_all=0)`)
 	}
 	args = append([]any{nowMS(), nowMS()}, args...)
 	result, err := s.db.ExecContext(ctx, `

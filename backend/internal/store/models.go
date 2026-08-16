@@ -17,6 +17,7 @@ type Feed struct {
 	Description            string             `json:"description"`
 	IconURL                string             `json:"iconUrl"`
 	Enabled                bool               `json:"enabled"`
+	HideFromAll            bool               `json:"hideFromAll"`
 	ETag                   string             `json:"-"`
 	LastModified           string             `json:"-"`
 	LastCheckedAt          *int64             `json:"lastCheckedAt,omitempty"`

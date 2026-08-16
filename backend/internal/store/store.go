@@ -104,7 +104,9 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		SELECT
 			(SELECT count(*) FROM feeds),
 			(SELECT count(*) FROM articles),
-			(SELECT count(*) FROM articles WHERE read_at IS NULL),
+			(SELECT count(*) FROM articles a
+				JOIN feeds f ON f.id=a.feed_id
+				WHERE a.read_at IS NULL AND f.hide_from_all=0),
 			(SELECT count(*) FROM articles WHERE starred_at IS NOT NULL)
 	`).Scan(&result.Feeds, &result.Articles, &result.Unread, &result.Starred)
 	return result, err

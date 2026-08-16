@@ -253,6 +253,7 @@ func (s *Server) patchFeed(response http.ResponseWriter, request *http.Request) 
 	var body struct {
 		Title                  string                   `json:"title"`
 		Enabled                bool                     `json:"enabled"`
+		HideFromAll            bool                     `json:"hideFromAll"`
 		RefreshIntervalSeconds int                      `json:"refreshIntervalSeconds"`
 		ExtractionMode         string                   `json:"extractionMode"`
 		FolderIDs              []int64                  `json:"folderIds"`
@@ -267,7 +268,7 @@ func (s *Server) patchFeed(response http.ResponseWriter, request *http.Request) 
 			return
 		}
 	}
-	if err := s.store.UpdateFeed(request.Context(), id, body.Title, body.Enabled,
+	if err := s.store.UpdateFeed(request.Context(), id, body.Title, body.Enabled, body.HideFromAll,
 		body.RefreshIntervalSeconds, body.ExtractionMode, body.FolderIDs); err != nil {
 		handleStoreError(response, err)
 		return
@@ -317,6 +318,7 @@ func (s *Server) bulkFeeds(response http.ResponseWriter, request *http.Request) 
 		return
 	}
 	validAction := body.Action == "enable" || body.Action == "disable" ||
+		body.Action == "hide-from-all" || body.Action == "show-in-all" ||
 		body.Action == "add-folder" || body.Action == "remove-folder" ||
 		body.Action == "move-folder"
 	if !validAction {
@@ -333,6 +335,10 @@ func (s *Server) bulkFeeds(response http.ResponseWriter, request *http.Request) 
 		err = s.store.BulkSetFeedsEnabled(request.Context(), body.FeedIDs, true)
 	case "disable":
 		err = s.store.BulkSetFeedsEnabled(request.Context(), body.FeedIDs, false)
+	case "hide-from-all":
+		err = s.store.BulkSetFeedsHideFromAll(request.Context(), body.FeedIDs, true)
+	case "show-in-all":
+		err = s.store.BulkSetFeedsHideFromAll(request.Context(), body.FeedIDs, false)
 	case "add-folder":
 		err = s.store.BulkUpdateFeedFolders(
 			request.Context(), body.FeedIDs, "add", body.FolderID, 0,

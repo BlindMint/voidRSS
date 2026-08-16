@@ -137,7 +137,13 @@
   let loadingTagFacets = false;
   let expandedFeedID = 0;
   let feedManagerSearch = '';
-  let feedManagerFilter: 'all' | 'enabled' | 'disabled' | 'errors' | 'unfoldered' = 'all';
+  let feedManagerFilter:
+    | 'all'
+    | 'enabled'
+    | 'disabled'
+    | 'hidden'
+    | 'errors'
+    | 'unfoldered' = 'all';
   let feedManagerSort: 'name' | 'unread' | 'errors' = 'name';
   let feedManagerFolderID = 0;
   let feedSelectionMode = false;
@@ -681,15 +687,22 @@
   async function updateFeed(feed: Feed, patch: Partial<Feed>, options: { quiet?: boolean } = {}) {
     managerBusy = true;
     try {
+      const hideChanged =
+        patch.hideFromAll !== undefined && patch.hideFromAll !== feed.hideFromAll;
       await api.patchFeed(feed.id, {
         title: patch.title ?? feed.title,
         enabled: patch.enabled ?? feed.enabled,
+        hideFromAll: patch.hideFromAll ?? feed.hideFromAll,
         refreshIntervalSeconds: patch.refreshIntervalSeconds ?? feed.refreshIntervalSeconds,
         extractionMode: patch.extractionMode ?? feed.extractionMode,
         folderIds: patch.folderIds ?? feed.folderIds,
         webFeed: patch.webFeed
       });
       await loadBootstrap();
+      // Hide-from-All changes the global stream membership; refresh if viewing All.
+      if (hideChanged && scope.kind === 'all') {
+        await loadArticles();
+      }
       if (!options.quiet) showToast('Feed updated');
     } catch (cause) {
       showToast(message(cause));
@@ -835,6 +848,7 @@
       }
       if (filter === 'enabled') return feed.enabled;
       if (filter === 'disabled') return !feed.enabled;
+      if (filter === 'hidden') return feed.hideFromAll;
       if (filter === 'errors') return feed.consecutiveFailures > 0;
       if (filter === 'unfoldered') return feed.folderIds.length === 0;
       return true;
@@ -1132,8 +1146,38 @@
     if (!enabled) selectedFeedIDs = [];
   }
 
+  function feedIDsInFolderTree(folderID: number): number[] {
+    const folderIDs = new Set<number>();
+    const collect = (id: number) => {
+      folderIDs.add(id);
+      for (const folder of allFolders) {
+        if (folder.parentId === id) collect(folder.id);
+      }
+    };
+    collect(folderID);
+    return (data?.feeds ?? [])
+      .filter((feed) => feed.folderIds.some((id) => folderIDs.has(id)))
+      .map((feed) => feed.id);
+  }
+
+  async function setCollectionHideFromAll(folderID: number, hide: boolean) {
+    const feedIDs = feedIDsInFolderTree(folderID);
+    if (!feedIDs.length) {
+      showToast('No feeds in this collection');
+      return;
+    }
+    await runBulkFeedAction(hide ? 'hide-from-all' : 'show-in-all', feedIDs);
+  }
+
   async function runBulkFeedAction(
-    action: 'enable' | 'disable' | 'add-folder' | 'remove-folder' | 'move-folder',
+    action:
+      | 'enable'
+      | 'disable'
+      | 'hide-from-all'
+      | 'show-in-all'
+      | 'add-folder'
+      | 'remove-folder'
+      | 'move-folder',
     feedIDs = selectedFeedIDs,
     folderID = bulkFolderID,
     fromFolderID = feedManagerFolderID
@@ -1155,6 +1199,12 @@
         fromFolderId: fromFolderID || undefined
       });
       await loadBootstrap();
+      if (
+        (action === 'hide-from-all' || action === 'show-in-all') &&
+        scope.kind === 'all'
+      ) {
+        await loadArticles();
+      }
       if (feedIDs === selectedFeedIDs) {
         selectedFeedIDs = [];
         feedSelectionMode = false;
@@ -2375,6 +2425,22 @@
                   <button
                     type="button"
                     role="menuitem"
+                    on:click={() => {
+                      closeNavMenu();
+                      void setCollectionHideFromAll(row.id, true);
+                    }}>Hide feeds from All</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      closeNavMenu();
+                      void setCollectionHideFromAll(row.id, false);
+                    }}>Show feeds in All</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
                     class="danger"
                     on:click={() => {
                       closeNavMenu();
@@ -2482,9 +2548,14 @@
                 class:active={scope.kind === 'feed' && scope.id === row.feed.id}
                 class:feed-error={row.feed.consecutiveFailures > 0}
                 class:feed-disabled={!row.feed.enabled}
-                title={row.feed.enabled
-                  ? row.feed.lastError || row.feed.title
-                  : `Disabled · ${row.feed.title}`}
+                class:feed-hidden={row.feed.hideFromAll}
+                title={[
+                  !row.feed.enabled ? 'Disabled' : '',
+                  row.feed.hideFromAll ? 'Hidden from All' : '',
+                  row.feed.lastError || row.feed.title
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
                 on:click={() => {
                   closeNavMenu();
                   void chooseScope({
@@ -2570,6 +2641,23 @@
                     >{(data?.feeds.find((item) => item.id === row.feed.id)?.enabled ?? true)
                       ? 'Disable'
                       : 'Enable'}</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      const feed = data?.feeds.find((item) => item.id === row.feed.id);
+                      closeNavMenu();
+                      if (feed)
+                        void updateFeed(
+                          feed,
+                          { hideFromAll: !feed.hideFromAll },
+                          { quiet: true }
+                        );
+                    }}
+                    >{(data?.feeds.find((item) => item.id === row.feed.id)?.hideFromAll ?? false)
+                      ? 'Show in All'
+                      : 'Hide from All'}</button
                   >
                   <button
                     type="button"
@@ -3626,6 +3714,22 @@
                     <button
                       type="button"
                       role="menuitem"
+                      on:click={() => {
+                        organizerMenu = null;
+                        void setCollectionHideFromAll(row.folder.id, true);
+                      }}>Hide feeds from All</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      on:click={() => {
+                        organizerMenu = null;
+                        void setCollectionHideFromAll(row.folder.id, false);
+                      }}>Show feeds in All</button
+                    >
+                    <button
+                      type="button"
+                      role="menuitem"
                       class="danger"
                       on:click={() => {
                         organizerMenu = null;
@@ -3744,6 +3848,7 @@
                 <option value="all">All</option>
                 <option value="enabled">Enabled</option>
                 <option value="disabled">Disabled</option>
+                <option value="hidden">Hidden from All</option>
                 <option value="errors">Errors</option>
                 <option value="unfoldered">Unfoldered</option>
               </select>
@@ -3823,6 +3928,16 @@
                 type="button"
                 disabled={!selectedFeedIDs.length || managerBusy}
                 on:click={() => runBulkFeedAction('disable')}>Disable</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || managerBusy}
+                on:click={() => runBulkFeedAction('hide-from-all')}>Hide from All</button
+              >
+              <button
+                type="button"
+                disabled={!selectedFeedIDs.length || managerBusy}
+                on:click={() => runBulkFeedAction('show-in-all')}>Show in All</button
               >
             </div>
           {/if}
@@ -3947,6 +4062,14 @@
                       void updateFeed(feed, { enabled: !feed.enabled }, { quiet: true });
                     }}>{feed.enabled ? 'Disable' : 'Enable'}</button
                   >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void updateFeed(feed, { hideFromAll: !feed.hideFromAll }, { quiet: true });
+                    }}>{feed.hideFromAll ? 'Show in All' : 'Hide from All'}</button
+                  >
                   {#if !librarySearching && feedManagerFolderID !== 0}
                     <button
                       type="button"
@@ -4012,6 +4135,24 @@
                         })}
                     />
                   </label>
+                  <label class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={feed.hideFromAll}
+                      disabled={managerBusy}
+                      on:change={(event) =>
+                        updateFeed(
+                          feed,
+                          { hideFromAll: (event.currentTarget as HTMLInputElement).checked },
+                          { quiet: true }
+                        )}
+                    />
+                    Hide from All articles
+                  </label>
+                  <small class="field-hint"
+                    >Still available from this feed or its collections; excluded from the main
+                    stream and its unread count.</small
+                  >
                   <label
                     >Reader extraction
                     <select
