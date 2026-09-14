@@ -982,14 +982,26 @@ button {
   min-height: 57px;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 12px 0 17px;
   border-bottom: 1px solid var(--line);
 }
 
 .column-heading > div,
+.column-heading-start,
 .heading-actions {
   display: flex;
   align-items: center;
+  min-width: 0;
+}
+
+.column-heading-start {
+  flex: 1 1 auto;
+  gap: 6px;
+}
+
+.heading-actions {
+  flex: 0 0 auto;
 }
 
 .heading-actions {
@@ -1076,16 +1088,58 @@ button {
   white-space: nowrap;
 }
 
+.column-heading-count,
 .column-heading > div > span {
+  flex: 0 0 auto;
   color: var(--faint);
   font-size: 11px;
 }
 
-.mobile-back {
+/* Desktop: chevron-only control is hidden; mobile styles enable the fat target. */
+.mobile-back,
+.mobile-scope-back {
   display: none;
-  color: var(--muted);
-  font-size: 27px;
+}
+
+.mobile-scope-back {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  margin: 0 0 0 -8px;
+  padding: 0 10px 0 6px;
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.2;
+  text-align: left;
   background: transparent;
+  cursor: pointer;
+}
+
+.mobile-scope-back:hover,
+.mobile-scope-back:focus-visible {
+  color: var(--text);
+  background: var(--surface-muted);
+}
+
+.mobile-back-chevron {
+  flex: 0 0 auto;
+  margin-right: 2px;
+  color: var(--muted);
+  font-size: 26px;
+  line-height: 1;
+  transform: translateY(-1px);
+}
+
+.mobile-scope-title {
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.mobile-reader-back {
+  max-width: min(52vw, 220px);
 }
 
 .filters {
@@ -1750,6 +1804,15 @@ button {
   background: transparent;
 }
 
+.reader-toolbar .mobile-scope-back {
+  width: auto;
+  min-width: 0;
+  height: auto;
+  min-height: 44px;
+  place-items: unset;
+  color: var(--text);
+}
+
 .reader-toolbar .original-toolbar-link {
   width: auto;
   padding: 0 8px;
@@ -2101,7 +2164,8 @@ kbd {
 }
 
 .modal label,
-.settings-drawer label {
+.settings-drawer label,
+.feed-editor label {
   display: grid;
   gap: 7px;
   margin-top: 18px;
@@ -3561,7 +3625,7 @@ kbd {
   font-weight: 500;
 }
 
-.manage-editor > label.checkbox-row input[type='checkbox'] {
+.manage-editor > label.checkbox-row input[type="checkbox"] {
   width: auto;
   margin: 0;
 }
@@ -3938,7 +4002,7 @@ kbd {
 
 .toast {
   position: fixed;
-  z-index: 40;
+  z-index: 60;
   right: 22px;
   bottom: 22px;
   max-width: min(360px, calc(100vw - 44px));
@@ -4127,8 +4191,18 @@ kbd {
     border: 0;
   }
 
-  .mobile-back {
-    display: block;
+  .column-heading {
+    padding-left: 10px;
+  }
+
+  .mobile-scope-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .mobile-reader-back {
+    display: inline-flex;
   }
 
   .reader {
@@ -4200,4 +4274,75 @@ kbd {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.add-feed-fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.add-feed-feedback {
+  font-size: 12px;
+  color: var(--muted);
+}
+.add-feed-feedback:empty {
+  display: none;
+}
+.add-feed-feedback p {
+  margin: 8px 0;
+}
+.add-feed-feedback button {
+  margin: 4px 8px 8px 0;
+}
+.add-feed-error {
+  color: var(--danger, #e47777);
+}
+.add-feed-fields input[aria-invalid="true"] {
+  border-color: var(--danger, #e47777);
+}
+.feed-check-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 7px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: middle;
+  animation: feed-check-spin 0.8s linear infinite;
+}
+@keyframes feed-check-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .feed-check-spinner {
+    animation: none;
+  }
+}
+
+.feed-refresh-status {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.feed-refresh-status details {
+  margin-top: 4px;
+  color: var(--danger);
+}
+
+.feed-refresh-status summary {
+  cursor: pointer;
+}
+
+.feed-refresh-status p {
+  margin: 5px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.feed-editor > .feed-url-field {
+  grid-template-columns: 1fr;
 }

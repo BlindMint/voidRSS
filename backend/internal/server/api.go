@@ -199,19 +199,59 @@ func (s *Server) createFeed(response http.ResponseWriter, request *http.Request)
 		writeError(response, http.StatusBadRequest, "feed URL must be an absolute HTTP or HTTPS URL")
 		return
 	}
+	// Check both the entered address and the discovered canonical feed address.
+	duplicate := func(rawURL string) bool {
+		feeds, listErr := s.store.Feeds(request.Context())
+		if listErr != nil {
+			handleStoreError(response, listErr)
+			return true
+		}
+		for _, existing := range feeds {
+			if existing.URL == rawURL || existing.SelfURL == rawURL {
+				writeJSON(response, http.StatusConflict, map[string]any{
+					"error": map[string]any{"message": "You’re already subscribed to this feed.", "existingFeed": existing},
+				})
+				return true
+			}
+		}
+		return false
+	}
+	if duplicate(parsed.String()) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), 30*time.Second)
+	defer cancel()
 	var item store.Feed
+	var initialCount int
 	if body.WebFeed != nil {
-		if err := s.fetcher.ValidateWebFeedDefinition(*body.WebFeed); err != nil {
-			writeError(response, http.StatusBadRequest, err.Error())
+		preview, previewErr := s.fetcher.PreviewWebFeed(ctx, parsed.String(), *body.WebFeed)
+		if previewErr != nil {
+			writeError(response, http.StatusUnprocessableEntity, "Couldn’t validate this web feed: "+previewErr.Error())
 			return
 		}
-		item, err = s.store.CreateWebFeed(
-			request.Context(), parsed.String(), body.Title, body.FolderIDs, *body.WebFeed,
-		)
+		if preview.Count == 0 {
+			writeError(response, http.StatusUnprocessableEntity, "No matching articles found. Check your selectors and preview again.")
+			return
+		}
+		initialCount = preview.Count
+		if strings.TrimSpace(body.Title) == "" {
+			body.Title = preview.Title
+		}
+		item, err = s.store.CreateWebFeed(ctx, parsed.String(), body.Title, body.FolderIDs, *body.WebFeed)
 	} else {
-		item, err = s.store.CreateFeed(
-			request.Context(), parsed.String(), body.Title, body.FolderIDs,
-		)
+		validated, validationErr := s.fetcher.ValidateSubscription(ctx, parsed.String())
+		if validationErr != nil {
+			writeError(response, http.StatusUnprocessableEntity, validationErr.Error())
+			return
+		}
+		if duplicate(validated.URL) {
+			return
+		}
+		initialCount = validated.Count
+		if strings.TrimSpace(body.Title) == "" {
+			body.Title = validated.Title
+		}
+		item, err = s.store.CreateFeed(ctx, validated.URL, body.Title, body.FolderIDs)
 	}
 	if err != nil {
 		handleStoreError(response, err)
@@ -224,7 +264,10 @@ func (s *Server) createFeed(response http.ResponseWriter, request *http.Request)
 			s.logger.Warn("initial feed fetch failed", "feed_id", id, "error", fetchErr)
 		}
 	}(item.ID)
-	writeJSON(response, http.StatusCreated, item)
+	writeJSON(response, http.StatusCreated, struct {
+		store.Feed
+		InitialCount int `json:"initialCount"`
+	}{item, initialCount})
 }
 
 func (s *Server) previewWebFeed(response http.ResponseWriter, request *http.Request) {

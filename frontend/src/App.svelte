@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
 
-  import { api } from './lib/api';
+  import { api, APIError } from './lib/api';
   import {
     UNFOLDERED_ID,
     buildCollectionRows,
@@ -10,6 +10,13 @@
     loadExpandedFolderIDs,
     saveExpandedFolderIDs
   } from './lib/subscriptionTree';
+  import {
+    loadPersistedScope,
+    loadPersistedStatus,
+    resolvePersistedScope,
+    savePersistedScope,
+    savePersistedStatus
+  } from './lib/sessionState';
   import { buildVisibleTagFacets } from './lib/tagFacets';
   import type {
     Appearance,
@@ -105,6 +112,8 @@
   let addTitle = '';
   let addFolderIDs: number[] = [];
   let addBusy = false;
+  let addError = '';
+  let existingAddFeed: Feed | null = null;
   let webFeedDraft: WebFeedDefinition = { ...emptyWebFeed };
   let webFeedPreview: WebFeedPreview | null = null;
   let webPreviewBusy = false;
@@ -137,8 +146,7 @@
   let loadingTagFacets = false;
   let expandedFeedID = 0;
   let feedManagerSearch = '';
-  let feedManagerFilter:
-    | 'all'
+  let feedManagerFilter: 'all'
     | 'enabled'
     | 'disabled'
     | 'hidden'
@@ -188,6 +196,9 @@
 
   onMount(() => {
     expandedFolderIDs = loadExpandedFolderIDs();
+    const savedStatus = loadPersistedStatus();
+    if (savedStatus) status = savedStatus;
+    const savedScope = loadPersistedScope();
     const media = window.matchMedia('(max-width: 920px)');
     const updateMobileLayout = () => {
       mobileLayout = media.matches;
@@ -198,6 +209,7 @@
     window.addEventListener('resize', updateArticleListWidth);
     void (async () => {
       await loadBootstrap();
+      scope = resolvePersistedScope(savedScope, data);
       ensureScopeVisibleInTree();
       await loadArticles();
       try {
@@ -337,12 +349,74 @@
 
   async function chooseScope(next: Scope) {
     scope = next;
+    savePersistedScope(next);
     selected = null;
     tagFilters = [];
     mobilePane = 'list';
     ensureScopeVisibleInTree();
     await loadArticles();
     if (filterPanelOpen) await loadTagFacets();
+  }
+
+  function setStatus(next: string) {
+    if (status === next) return;
+    status = next;
+    savePersistedStatus(next);
+    void loadArticles();
+    if (filterPanelOpen) void loadTagFacets();
+  }
+
+  function openMobileNav() {
+    mobilePane = 'nav';
+  }
+
+  function openMobileList() {
+    mobilePane = 'list';
+  }
+
+  function closeTransientUI(): boolean {
+    if (navMenu) {
+      navMenu = null;
+      return true;
+    }
+    if (organizerMenu) {
+      organizerMenu = null;
+      return true;
+    }
+    if (viewOptionsOpen) {
+      viewOptionsOpen = false;
+      return true;
+    }
+    if (labelMenuOpen) {
+      labelMenuOpen = false;
+      return true;
+    }
+    if (feedFolderPickerOpen) {
+      feedFolderPickerOpen = false;
+      return true;
+    }
+    if (expandedFeedID) {
+      closeFeedEditor();
+      return true;
+    }
+    if (filterPanelOpen) {
+      filterPanelOpen = false;
+      return true;
+    }
+    if (addFeedOpen) {
+      if (addBusy || webPreviewBusy) return true;
+      addFeedOpen = false;
+      return true;
+    }
+    if (moreOpen) {
+      moreOpen = false;
+      return true;
+    }
+    if (moveDialog) {
+      moveDialog = null;
+      return true;
+    }
+    return false;
   }
 
   function ensureScopeVisibleInTree() {
@@ -564,17 +638,61 @@
     });
   }
 
+  function viewAddedFeed(feed: Feed) {
+    addFeedOpen = false;
+    closeMore();
+    void chooseScope({ kind: 'feed', id: feed.id, title: feed.title });
+  }
+
+  async function addExistingFeedToCollections() {
+    if (!existingAddFeed || addBusy) return;
+    addBusy = true;
+    addError = '';
+    try {
+      const feed = existingAddFeed;
+      await api.patchFeed(feed.id, {
+        title: feed.title,
+        enabled: feed.enabled,
+        hideFromAll: feed.hideFromAll,
+        refreshIntervalSeconds: feed.refreshIntervalSeconds,
+        extractionMode: feed.extractionMode,
+        folderIds: [...new Set([...feed.folderIds, ...addFolderIDs])]
+      });
+      addFeedOpen = false;
+      await loadBootstrap();
+      showToast(
+        `✓ Added “${feed.title}” to selected collections`,
+        'View',
+        () => viewAddedFeed(feed),
+        4500
+      );
+    } catch (cause) {
+      addError = message(cause);
+    } finally {
+      addBusy = false;
+    }
+  }
+
   async function addFeed() {
-    if (!addURL.trim()) return;
+    if (!addURL.trim() || addBusy || webPreviewBusy) return;
     const creatingWebFeed = addMode === 'web';
     addBusy = true;
+    addError = '';
+    existingAddFeed = null;
     try {
-      await api.createFeed({
+      const feed = await api.createFeed({
         url: addURL.trim(),
         title: addTitle.trim() || undefined,
         folderIds: addFolderIDs.length ? addFolderIDs : undefined,
         webFeed: creatingWebFeed ? webFeedDraft : undefined
       });
+      const folders = data?.folders.filter((folder) => addFolderIDs.includes(folder.id)) ?? [];
+      const destination =
+        folders.length === 1
+          ? ` to “${folders[0].name}”`
+          : folders.length > 1
+            ? ` to ${folders.length} collections`
+            : '';
       addURL = '';
       addTitle = '';
       addFolderIDs = [];
@@ -583,13 +701,15 @@
       addMode = 'feed';
       addFeedOpen = false;
       showToast(
-        creatingWebFeed
-          ? 'Web feed created and first refresh started'
-          : 'Feed added and first refresh started'
+        `✓ Added “${feed.title}”${destination}${feed.initialCount === 0 ? ' · No articles yet' : ''}`,
+        'View',
+        () => viewAddedFeed(feed),
+        4500
       );
       await loadBootstrap();
     } catch (cause) {
-      showToast(message(cause));
+      addError = message(cause);
+      existingAddFeed = cause instanceof APIError ? (cause.existingFeed ?? null) : null;
     } finally {
       addBusy = false;
     }
@@ -597,6 +717,8 @@
 
   function openAddFeed(folderID = 0) {
     addFolderIDs = folderID > 0 ? [folderID] : [];
+    addError = '';
+    existingAddFeed = null;
     addFeedOpen = true;
   }
 
@@ -607,14 +729,15 @@
   }
 
   async function previewWebFeed() {
-    if (!addURL.trim()) return;
+    if (!addURL.trim() || addBusy || webPreviewBusy) return;
+    addError = '';
     webPreviewBusy = true;
     webFeedPreview = null;
     try {
       webFeedPreview = await api.previewWebFeed(addURL.trim(), webFeedDraft);
       if (!addTitle.trim() && webFeedPreview.title) addTitle = webFeedPreview.title;
     } catch (cause) {
-      showToast(message(cause));
+      addError = message(cause);
     } finally {
       webPreviewBusy = false;
     }
@@ -716,8 +839,10 @@
     managerBusy = true;
     try {
       await api.deleteFeed(feed.id);
+      if (expandedFeedID === feed.id) closeFeedEditor();
       if (scope.kind === 'feed' && scope.id === feed.id) {
         scope = { kind: 'all', title: 'All articles' };
+        savePersistedScope(scope);
         selected = null;
         await loadArticles();
       }
@@ -768,6 +893,12 @@
       await api.deleteFolder(id);
       if (feedManagerFolderID === id) feedManagerFolderID = 0;
       collectionExpandedIDs = collectionExpandedIDs.filter((folderID) => folderID !== id);
+      if (scope.kind === 'folder' && scope.id === id) {
+        scope = { kind: 'all', title: 'All articles' };
+        savePersistedScope(scope);
+        selected = null;
+        await loadArticles();
+      }
       await loadBootstrap();
       showToast('Collection deleted');
     } catch (cause) {
@@ -808,6 +939,9 @@
 
   function openFeedEditor(feedID: number, openFolderPicker = false) {
     expandedFeedID = feedID;
+    void tick().then(() => {
+      document.querySelector<HTMLButtonElement>('.feed-editor-header button')?.focus();
+    });
     feedFolderAddQuery = '';
     feedFolderPickerOpen = openFolderPicker;
     navMenu = null;
@@ -903,9 +1037,8 @@
     ? listFeedFolderCandidates(allFolders, expandedFeed, feedFolderAddQuery)
     : [];
 
-  function manageFeedInLibrary(feedID: number, openFolderPicker = false) {
+  function editFeedFromSidebar(feedID: number, openFolderPicker = false) {
     navMenu = null;
-    openMore('feeds');
     openFeedEditor(feedID, openFolderPicker);
     if (openFolderPicker) {
       void tick().then(() => {
@@ -1659,6 +1792,13 @@
     if (!window.confirm(`Delete label “${name}”?`)) return;
     try {
       await api.deleteLabel(id);
+      if (scope.kind === 'label' && scope.id === id) {
+        scope = { kind: 'all', title: 'All articles' };
+        savePersistedScope(scope);
+        selected = null;
+        await loadArticles();
+      }
+      if (labelFilter === id) labelFilter = 0;
       await loadBootstrap();
       showToast('Label deleted');
     } catch (cause) {
@@ -1886,6 +2026,7 @@
 
   function filterByLabel(labelID: number) {
     scope = { kind: 'all', title: 'All articles' };
+    savePersistedScope(scope);
     labelFilter = labelID;
     tagFilters = [];
     selected = null;
@@ -1896,6 +2037,7 @@
 
   function filterByTag(tagID: number) {
     scope = { kind: 'all', title: 'All articles' };
+    savePersistedScope(scope);
     tagFilters = [tagID];
     tagMode = 'any';
     labelFilter = 0;
@@ -1996,6 +2138,26 @@
 
   function onKeydown(event: KeyboardEvent) {
     const target = event.target as HTMLElement;
+    // Escape still works from buttons/menus so layered dismissal is reachable.
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (closeTransientUI()) return;
+      if (mobileLayout && mobilePane === 'nav') {
+        mobilePane = 'list';
+        return;
+      }
+      if (mobileLayout && mobilePane === 'reader') {
+        mobilePane = 'list';
+        return;
+      }
+      if (selected) {
+        selected = null;
+        if (mobileLayout) mobilePane = 'list';
+        return;
+      }
+      return;
+    }
+    if (expandedFeedID) return;
     if (target.matches('input, textarea, select, button') || event.metaKey || event.ctrlKey) return;
     const index = selected ? articles.findIndex((article) => article.id === selected?.id) : -1;
     if (event.key === 'j' && articles.length) {
@@ -2009,20 +2171,11 @@
     } else if (event.key === 'o' && selected?.url) {
       window.open(selected.url, '_blank', 'noopener,noreferrer');
     } else if (event.key === 'b') {
-      toggleSidebar();
-    } else if (event.key === 'Escape') {
-      if (mobileLayout && mobilePane === 'nav') {
-        mobilePane = 'list';
-        return;
+      if (mobileLayout) {
+        mobilePane = mobilePane === 'nav' ? 'list' : 'nav';
+      } else {
+        toggleSidebar();
       }
-      moreOpen = false;
-      addFeedOpen = false;
-      viewOptionsOpen = false;
-      labelMenuOpen = false;
-      filterPanelOpen = false;
-      navMenu = null;
-      feedFolderPickerOpen = false;
-      mobilePane = 'list';
     }
   }
 
@@ -2100,7 +2253,9 @@
     return cause instanceof Error ? cause.message : 'Something went wrong';
   }
 
-  function showToast(value: string, actionLabel = '', action: (() => void) | null = null) {
+  function showToast(value: string, actionLabel = '', action: (() => void) | null = null,
+    duration = 2800
+  ) {
     toast = value;
     toastActionLabel = actionLabel;
     toastAction = action;
@@ -2110,7 +2265,7 @@
         toastActionLabel = '';
         toastAction = null;
       }
-    }, 2800);
+    }, duration);
   }
 </script>
 
@@ -2595,7 +2750,7 @@
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => manageFeedInLibrary(row.feed.id, false)}>Edit…</button
+                    on:click={() => editFeedFromSidebar(row.feed.id, false)}>Edit…</button
                   >
                   <button
                     type="button"
@@ -2616,7 +2771,7 @@
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => manageFeedInLibrary(row.feed.id, true)}
+                    on:click={() => editFeedFromSidebar(row.feed.id, true)}
                     >Organize in collections…</button
                   >
                   {#if row.folderId}
@@ -2768,16 +2923,22 @@
 
   <section class="article-column" aria-label="Article list">
     <div class="column-heading">
-      <div>
+      <div class="column-heading-start">
         {#if mobileLayout}
           <button
-            class="mobile-back"
-            aria-label="Open navigation"
-            on:click={() => (mobilePane = 'nav')}>‹</button
+            type="button"
+            class="mobile-scope-back"
+            title="Open collections"
+            aria-label="Open collections"
+            on:click={openMobileNav}
           >
+            <span class="mobile-back-chevron" aria-hidden="true">‹</span>
+            <span class="mobile-scope-title truncate">{scope.title}</span>
+          </button>
+        {:else}
+          <h1>{scope.title}</h1>
         {/if}
-        <h1>{scope.title}</h1>
-        <span>{articles.length}{nextCursor ? '+' : ''}</span>
+        <span class="column-heading-count">{articles.length}{nextCursor ? '+' : ''}</span>
       </div>
       <div class="heading-actions">
         <button
@@ -2832,7 +2993,9 @@
             </label>
             <label>
               <span>Articles</span>
-              <select bind:value={status} on:change={() => loadArticles()}>
+              <select
+                value={status}
+                on:change={(event) => setStatus((event.currentTarget as HTMLSelectElement).value)}>
                 <option value="unread">Unread</option>
                 <option value="all">All</option>
                 <option value="read">Read</option>
@@ -2879,11 +3042,7 @@
         {#each ['unread', 'all', 'read'] as filter}
           <button
             class:active={status === filter}
-            on:click={() => {
-              status = filter;
-              void loadArticles();
-              if (filterPanelOpen) void loadTagFacets();
-            }}>{filter}</button
+            on:click={() => setStatus(filter)}>{filter}</button
           >
         {/each}
       </div>
@@ -3142,9 +3301,15 @@
       <div class="reader-toolbar">
         {#if mobileLayout}
           <button
-            class="mobile-back"
+            type="button"
+            class="mobile-scope-back mobile-reader-back"
+            title="Back to articles"
             aria-label="Back to articles"
-            on:click={() => (mobilePane = 'list')}>‹</button
+            on:click={openMobileList}
+          >
+            <span class="mobile-back-chevron" aria-hidden="true">‹</span>
+            <span class="mobile-scope-title truncate">Articles</span>
+          </button
           >
         {:else}
           <span></span>
@@ -3312,134 +3477,410 @@
   </main>
 </div>
 
+{#if expandedFeed}
+  {@const feed = expandedFeed}
+  <div
+    class="manager-editor-backdrop"
+    role="presentation"
+    on:click|self={closeFeedEditor}
+  >
+    <div
+      class="manage-editor feed-editor"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Edit ${feed.title}`}
+    >
+      <header class="feed-editor-header">
+        <div>
+          <small>Feed settings</small>
+          <h3>{feed.title}</h3>
+        </div>
+        <button type="button" aria-label="Close feed editor" on:click={closeFeedEditor}
+          >×</button
+        >
+      </header>
+      <label class="feed-url-field">
+        {feed.webFeed ? 'Website URL' : 'Feed URL'}
+        <input readonly value={feed.webFeed ? feed.url : feed.selfUrl || feed.url} />
+      </label>
+      <div class="feed-refresh-status">
+        <span>{!feed.enabled ? 'Paused · ' : ''}{feed.lastSuccessAt
+          ? `Last fetched ${new Date(feed.lastSuccessAt).toLocaleString()}`
+          : 'Not fetched yet'}</span>
+        {#if feed.lastError}
+          <details>
+            <summary>Last refresh failed</summary>
+            <p>{feed.lastError}</p>
+          </details>
+        {/if}
+      </div>
+      <label
+        >Title
+        <input
+          value={feed.title}
+          on:change={(event) =>
+            updateFeed(feed, {
+              title: (event.currentTarget as HTMLInputElement).value
+            })}
+        />
+      </label>
+      <label class="checkbox-row">
+        <input
+          type="checkbox"
+          checked={feed.hideFromAll}
+          disabled={managerBusy}
+          on:change={(event) =>
+            updateFeed(
+              feed,
+              { hideFromAll: (event.currentTarget as HTMLInputElement).checked },
+              { quiet: true }
+            )}
+        />
+        Hide from All articles
+      </label>
+      <small class="field-hint"
+        >Still available from this feed or its collections; excluded from the main
+        stream and its unread count.</small
+      >
+      <label
+        >Reader extraction
+        <select
+          value={feed.extractionMode}
+          on:change={(event) =>
+            updateFeed(feed, {
+              extractionMode: (event.currentTarget as HTMLSelectElement).value
+            })}
+        >
+          <option value="inherit">Use global setting</option>
+          <option value="smart">Smart on open</option>
+          <option value="manual">Manual only</option>
+          <option value="always">Always when opened</option>
+          <option value="never">Never</option>
+        </select>
+      </label>
+      {#if feed.webFeed}
+        <div class="web-feed-editor">
+          <div>
+            <strong>Web Feed Builder</strong>
+            <small>CSS selectors used when this page refreshes</small>
+          </div>
+          <label>
+            Item
+            <input bind:value={feed.webFeed.itemSelector} />
+          </label>
+          <label>
+            Title
+            <input bind:value={feed.webFeed.titleSelector} />
+          </label>
+          <label>
+            Link
+            <input bind:value={feed.webFeed.linkSelector} />
+          </label>
+          <label>
+            Content
+            <input bind:value={feed.webFeed.contentSelector} />
+          </label>
+          <label>
+            Summary
+            <input bind:value={feed.webFeed.summarySelector} />
+          </label>
+          <label>
+            Date
+            <input bind:value={feed.webFeed.dateSelector} />
+          </label>
+          <label>
+            Date layout
+            <input bind:value={feed.webFeed.dateFormat} />
+          </label>
+          <label>
+            Author
+            <input bind:value={feed.webFeed.authorSelector} />
+          </label>
+          <label>
+            Thumbnail
+            <input bind:value={feed.webFeed.thumbnailSelector} />
+          </label>
+          <div class="web-feed-editor-actions">
+            <button
+              type="button"
+              disabled={managedWebPreviewFeedID === feed.id}
+              on:click={() => previewManagedWebFeed(feed)}
+              >{managedWebPreviewFeedID === feed.id
+                ? 'Testing…'
+                : 'Test selectors'}</button
+            >
+            <button
+              type="button"
+              class="primary"
+              disabled={managerBusy}
+              on:click={() => updateFeed(feed, { webFeed: feed.webFeed })}
+              >Save selectors</button
+            >
+          </div>
+        </div>
+      {/if}
+      <div class="membership-panel">
+        <div class="membership-panel-heading">
+          <span>Collections</span>
+        </div>
+        {#if feed.folderIds.length}
+          <div class="membership-chips">
+            {#each feed.folderIds as folderID}
+              <span class="membership-chip">
+                <span style:padding-left={`${folderDepth(folderID) * 4}px`}
+                  >{folderName(folderID)}</span
+                >
+                <button
+                  type="button"
+                  disabled={managerBusy}
+                  aria-label={`Remove from ${folderName(folderID)}`}
+                  on:click={() => removeFeedFromFolder(feed, folderID)}>×</button
+                >
+              </span>
+            {/each}
+          </div>
+        {:else}
+          <p class="membership-empty">Not in any collection.</p>
+        {/if}
+        {#if data?.folders.length}
+          <div class="membership-picker feed-folder-picker">
+            <input
+              id={`feed-folder-picker-${feed.id}`}
+              bind:value={feedFolderAddQuery}
+              placeholder="Add to collection…"
+              aria-label="Add this feed to a collection"
+              aria-expanded={feedFolderPickerOpen}
+              on:focus={() => (feedFolderPickerOpen = true)}
+            />
+            {#if feedFolderPickerOpen}
+              <ul class="picker-results" role="listbox">
+                {#each openFeedFolderOptions as folder}
+                  <li>
+                    <button
+                      type="button"
+                      disabled={managerBusy}
+                      on:click={() => {
+                        addFeedToFolder(feed, folder.id);
+                        feedFolderAddQuery = '';
+                      }}
+                    >
+                      <span style:padding-left={`${folderDepth(folder.id) * 10}px`}
+                        >{folder.name}</span
+                      >
+                      <span class="typeahead-action">Add</span>
+                    </button>
+                  </li>
+                {:else}
+                  <li class="typeahead-empty">
+                    {feedFolderAddQuery.trim()
+                      ? 'No matching collections'
+                      : 'Already in every collection'}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {:else}
+          <p class="membership-empty">Create a collection to organize this feed.</p>
+        {/if}
+      </div>
+      <div class="editor-danger-zone">
+        <button type="button" class="danger-button" on:click={() => deleteFeed(feed)}
+          >Unsubscribe and delete articles…</button
+        >
+      </div>
+    </div>
+  </div>
+{/if}
+
 {#if addFeedOpen}
-  <dialog open class="modal-backdrop" on:click|self={() => (addFeedOpen = false)}>
+  <dialog
+    open
+    class="modal-backdrop"
+    on:click|self={() => {
+      if (!addBusy && !webPreviewBusy) addFeedOpen = false;
+    }}
+  >
     <form class:modal-wide={addMode === 'web'} class="modal" on:submit|preventDefault={addFeed}>
       <header>
         <h2>Add a feed</h2>
-        <button type="button" on:click={() => (addFeedOpen = false)}>×</button>
-      </header>
-      <div class="mode-switch" aria-label="Feed type">
         <button
           type="button"
-          class:active={addMode === 'feed'}
+          disabled={addBusy || webPreviewBusy}
           on:click={() => {
-            addMode = 'feed';
-            webFeedPreview = null;
-          }}>RSS / Atom</button
+            if (!addBusy && !webPreviewBusy) addFeedOpen = false;
+          }}>×</button
         >
-        <button type="button" class:active={addMode === 'web'} on:click={() => (addMode = 'web')}
-          >Web Feed Builder</button
-        >
-      </div>
-      <label>
-        {addMode === 'web' ? 'Website URL' : 'Feed or website URL'}
-        <input
-          type="url"
-          required
-          bind:value={addURL}
-          placeholder={addMode === 'web'
-            ? 'https://example.com/news'
-            : 'https://example.com/feed.xml'}
-        />
-      </label>
-      <label>
-        Title <span>optional</span>
-        <input
-          bind:value={addTitle}
-          placeholder={addMode === 'web' ? 'Detected during preview' : 'Detected from the feed'}
-        />
-      </label>
-      {#if addMode === 'web'}
-        <p class="modal-note">
-          Turn a static HTML page into a VoidRSS feed. Selectors run against the downloaded HTML;
-          JavaScript-rendered pages are not supported in this first version.
-        </p>
-        <div class="selector-grid">
-          <label>
-            Repeating item selector
-            <input required bind:value={webFeedDraft.itemSelector} placeholder="article.card" />
-          </label>
-          <label>
-            Title selector
-            <input required bind:value={webFeedDraft.titleSelector} placeholder="h2" />
-          </label>
-          <label>
-            Link selector
-            <input required bind:value={webFeedDraft.linkSelector} placeholder="a.headline" />
-          </label>
-          <label>
-            Content selector <span>optional</span>
-            <input bind:value={webFeedDraft.contentSelector} placeholder=".description" />
-          </label>
-          <label>
-            Summary selector <span>optional</span>
-            <input bind:value={webFeedDraft.summarySelector} placeholder=".dek" />
-          </label>
-          <label>
-            Date selector <span>optional</span>
-            <input bind:value={webFeedDraft.dateSelector} placeholder="time" />
-          </label>
-          <label>
-            Author selector <span>optional</span>
-            <input bind:value={webFeedDraft.authorSelector} placeholder=".byline" />
-          </label>
-          <label>
-            Thumbnail selector <span>optional</span>
-            <input bind:value={webFeedDraft.thumbnailSelector} placeholder="img" />
-          </label>
-          <label>
-            Custom date layout <span>optional</span>
-            <input bind:value={webFeedDraft.dateFormat} placeholder="2006-01-02" />
-          </label>
+      </header>
+      <fieldset class="add-feed-fields" disabled={addBusy || webPreviewBusy}>
+        <div class="mode-switch" aria-label="Feed type">
+          <button
+            type="button"
+            class:active={addMode === 'feed'}
+            on:click={() => {
+              addMode = 'feed';
+              addError = '';
+              existingAddFeed = null;
+              webFeedPreview = null;
+            }}>RSS / Atom</button
+          >
+          <button
+            type="button"
+            class:active={addMode === 'web'}
+            on:click={() => {
+              addMode = 'web';
+              addError = '';
+              existingAddFeed = null;
+            }}>Web Feed Builder</button
+          >
         </div>
-        <p class="selector-help">
-          Use <code>:self</code> when the repeating item is itself the title or link element. Link, image,
-          and time attributes are detected automatically.
-        </p>
+        <label>
+          {addMode === 'web' ? 'Website URL' : 'Feed or website URL'}
+          <input
+            type="url"
+            required
+            bind:value={addURL}
+            aria-invalid={!!addError && !existingAddFeed}
+            aria-describedby="add-feed-feedback"
+            on:input={() => {
+              addError = '';
+              existingAddFeed = null;
+              webFeedPreview = null;
+            }}
+            placeholder={addMode === 'web'
+              ? 'https://example.com/news'
+              : 'https://example.com/feed.xml'}
+          />
+        </label>
+        <div id="add-feed-feedback" class="add-feed-feedback">
+          {#if addError}
+            <p class="add-feed-error" role="alert">{addError}</p>
+          {:else if addBusy}
+            <p role="status">
+              {addMode === 'web'
+                ? 'Checking page and selectors…'
+                : 'Checking the URL, advertised feeds, and common feed paths…'}
+            </p>
+          {/if}
+          {#if existingAddFeed}
+            <button type="button" on:click={() => existingAddFeed && viewAddedFeed(existingAddFeed)}
+              >View feed</button
+            >
+            {#if addFolderIDs.some((id) => !existingAddFeed?.folderIds.includes(id))}
+              <button type="button" on:click={addExistingFeedToCollections}
+                >Add to selected collections</button
+              >
+            {/if}
+          {/if}
+        </div>
+        <label>
+          Title <span>optional</span>
+          <input
+            bind:value={addTitle}
+            placeholder={addMode === 'web' ? 'Detected during preview' : 'Detected from the feed'}
+          />
+        </label>
+        {#if addMode === 'web'}
+          <p class="modal-note">
+            Turn a static HTML page into a VoidRSS feed. Selectors run against the downloaded HTML;
+            JavaScript-rendered pages are not supported in this first version.
+          </p>
+          <div class="selector-grid">
+            <label>
+              Repeating item selector
+              <input required bind:value={webFeedDraft.itemSelector} placeholder="article.card" />
+            </label>
+            <label>
+              Title selector
+              <input required bind:value={webFeedDraft.titleSelector} placeholder="h2" />
+            </label>
+            <label>
+              Link selector
+              <input required bind:value={webFeedDraft.linkSelector} placeholder="a.headline" />
+            </label>
+            <label>
+              Content selector <span>optional</span>
+              <input bind:value={webFeedDraft.contentSelector} placeholder=".description" />
+            </label>
+            <label>
+              Summary selector <span>optional</span>
+              <input bind:value={webFeedDraft.summarySelector} placeholder=".dek" />
+            </label>
+            <label>
+              Date selector <span>optional</span>
+              <input bind:value={webFeedDraft.dateSelector} placeholder="time" />
+            </label>
+            <label>
+              Author selector <span>optional</span>
+              <input bind:value={webFeedDraft.authorSelector} placeholder=".byline" />
+            </label>
+            <label>
+              Thumbnail selector <span>optional</span>
+              <input bind:value={webFeedDraft.thumbnailSelector} placeholder="img" />
+            </label>
+            <label>
+              Custom date layout <span>optional</span>
+              <input bind:value={webFeedDraft.dateFormat} placeholder="2006-01-02" />
+            </label>
+          </div>
+          <p class="selector-help">
+            Use <code>:self</code> when the repeating item is itself the title or link element. Link,
+            image, and time attributes are detected automatically.
+          </p>
+          <button
+            type="button"
+            class="preview-button"
+            disabled={webPreviewBusy || !addURL.trim()}
+            on:click={previewWebFeed}
+            >{webPreviewBusy ? 'Testing selectors…' : 'Preview matches'}</button
+          >
+          {#if webFeedPreview}
+            <div class="web-preview">
+              <div>
+                <strong>{webFeedPreview.count} matching items</strong>
+                <small>Showing up to 10</small>
+              </div>
+              {#each webFeedPreview.items as item}
+                <a href={item.url} target="_blank" rel="noopener noreferrer">
+                  <strong>{item.title}</strong>
+                  <small>{item.author || item.summary || item.url}</small>
+                </a>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+        {#if data?.folders.length}
+          <fieldset class="add-folder-fieldset">
+            <legend>Collections <span>Optional; choose more than one</span></legend>
+            <div class="add-folder-options">
+              {#each orderedFolders as folder}
+                <label style:padding-left={`${8 + folderDepth(folder.id) * 12}px`}>
+                  <input
+                    type="checkbox"
+                    checked={addFolderIDs.includes(folder.id)}
+                    on:change={() => toggleAddFolder(folder.id)}
+                  />
+                  <span>{folder.name}</span>
+                </label>
+              {/each}
+            </div>
+          </fieldset>
+        {/if}
+      </fieldset>
+      <footer>
         <button
           type="button"
-          class="preview-button"
-          disabled={webPreviewBusy || !addURL.trim()}
-          on:click={previewWebFeed}
-          >{webPreviewBusy ? 'Testing selectors…' : 'Preview matches'}</button
+          disabled={addBusy || webPreviewBusy}
+          on:click={() => {
+            if (!addBusy && !webPreviewBusy) addFeedOpen = false;
+          }}>Cancel</button
         >
-        {#if webFeedPreview}
-          <div class="web-preview">
-            <div>
-              <strong>{webFeedPreview.count} matching items</strong>
-              <small>Showing up to 10</small>
-            </div>
-            {#each webFeedPreview.items as item}
-              <a href={item.url} target="_blank" rel="noopener noreferrer">
-                <strong>{item.title}</strong>
-                <small>{item.author || item.summary || item.url}</small>
-              </a>
-            {/each}
-          </div>
-        {/if}
-      {/if}
-      {#if data?.folders.length}
-        <fieldset class="add-folder-fieldset">
-          <legend>Collections <span>Optional; choose more than one</span></legend>
-          <div class="add-folder-options">
-            {#each orderedFolders as folder}
-              <label style:padding-left={`${8 + folderDepth(folder.id) * 12}px`}>
-                <input
-                  type="checkbox"
-                  checked={addFolderIDs.includes(folder.id)}
-                  on:change={() => toggleAddFolder(folder.id)}
-                />
-                <span>{folder.name}</span>
-              </label>
-            {/each}
-          </div>
-        </fieldset>
-      {/if}
-      <footer>
-        <button type="button" on:click={() => (addFeedOpen = false)}>Cancel</button>
-        <button class="primary" disabled={addBusy}
-          >{addBusy ? 'Adding…' : addMode === 'web' ? 'Create web feed' : 'Add feed'}</button
+        <button class="primary" disabled={addBusy || webPreviewBusy || !addURL.trim()}
+          >{#if addBusy}<span class="feed-check-spinner" aria-hidden="true"></span>{/if}{addBusy
+            ? 'Checking feed…'
+            : addMode === 'web'
+              ? 'Create web feed'
+              : 'Add feed'}</button
         >
       </footer>
     </form>
@@ -4104,205 +4545,6 @@
                 </div>
               {/if}
             </div>
-            {#if expandedFeedID === feed.id}
-              <div
-                class="manager-editor-backdrop"
-                role="presentation"
-                on:click|self={closeFeedEditor}
-              >
-                <div
-                  class="manage-editor feed-editor"
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label={`Edit ${feed.title}`}
-                >
-                  <header class="feed-editor-header">
-                    <div>
-                      <small>Feed settings</small>
-                      <h3>{feed.title}</h3>
-                    </div>
-                    <button type="button" aria-label="Close feed editor" on:click={closeFeedEditor}
-                      >×</button
-                    >
-                  </header>
-                  <label
-                    >Title
-                    <input
-                      value={feed.title}
-                      on:change={(event) =>
-                        updateFeed(feed, {
-                          title: (event.currentTarget as HTMLInputElement).value
-                        })}
-                    />
-                  </label>
-                  <label class="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={feed.hideFromAll}
-                      disabled={managerBusy}
-                      on:change={(event) =>
-                        updateFeed(
-                          feed,
-                          { hideFromAll: (event.currentTarget as HTMLInputElement).checked },
-                          { quiet: true }
-                        )}
-                    />
-                    Hide from All articles
-                  </label>
-                  <small class="field-hint"
-                    >Still available from this feed or its collections; excluded from the main
-                    stream and its unread count.</small
-                  >
-                  <label
-                    >Reader extraction
-                    <select
-                      value={feed.extractionMode}
-                      on:change={(event) =>
-                        updateFeed(feed, {
-                          extractionMode: (event.currentTarget as HTMLSelectElement).value
-                        })}
-                    >
-                      <option value="inherit">Use global setting</option>
-                      <option value="smart">Smart on open</option>
-                      <option value="manual">Manual only</option>
-                      <option value="always">Always when opened</option>
-                      <option value="never">Never</option>
-                    </select>
-                  </label>
-                  {#if feed.webFeed}
-                    <div class="web-feed-editor">
-                      <div>
-                        <strong>Web Feed Builder</strong>
-                        <small>CSS selectors used when this page refreshes</small>
-                      </div>
-                      <label>
-                        Item
-                        <input bind:value={feed.webFeed.itemSelector} />
-                      </label>
-                      <label>
-                        Title
-                        <input bind:value={feed.webFeed.titleSelector} />
-                      </label>
-                      <label>
-                        Link
-                        <input bind:value={feed.webFeed.linkSelector} />
-                      </label>
-                      <label>
-                        Content
-                        <input bind:value={feed.webFeed.contentSelector} />
-                      </label>
-                      <label>
-                        Summary
-                        <input bind:value={feed.webFeed.summarySelector} />
-                      </label>
-                      <label>
-                        Date
-                        <input bind:value={feed.webFeed.dateSelector} />
-                      </label>
-                      <label>
-                        Date layout
-                        <input bind:value={feed.webFeed.dateFormat} />
-                      </label>
-                      <label>
-                        Author
-                        <input bind:value={feed.webFeed.authorSelector} />
-                      </label>
-                      <label>
-                        Thumbnail
-                        <input bind:value={feed.webFeed.thumbnailSelector} />
-                      </label>
-                      <div class="web-feed-editor-actions">
-                        <button
-                          type="button"
-                          disabled={managedWebPreviewFeedID === feed.id}
-                          on:click={() => previewManagedWebFeed(feed)}
-                          >{managedWebPreviewFeedID === feed.id
-                            ? 'Testing…'
-                            : 'Test selectors'}</button
-                        >
-                        <button
-                          type="button"
-                          class="primary"
-                          disabled={managerBusy}
-                          on:click={() => updateFeed(feed, { webFeed: feed.webFeed })}
-                          >Save selectors</button
-                        >
-                      </div>
-                    </div>
-                  {/if}
-                  <div class="membership-panel">
-                    <div class="membership-panel-heading">
-                      <span>Collections</span>
-                    </div>
-                    {#if feed.folderIds.length}
-                      <div class="membership-chips">
-                        {#each feed.folderIds as folderID}
-                          <span class="membership-chip">
-                            <span style:padding-left={`${folderDepth(folderID) * 4}px`}
-                              >{folderName(folderID)}</span
-                            >
-                            <button
-                              type="button"
-                              disabled={managerBusy}
-                              aria-label={`Remove from ${folderName(folderID)}`}
-                              on:click={() => removeFeedFromFolder(feed, folderID)}>×</button
-                            >
-                          </span>
-                        {/each}
-                      </div>
-                    {:else}
-                      <p class="membership-empty">Not in any collection.</p>
-                    {/if}
-                    {#if data?.folders.length}
-                      <div class="membership-picker feed-folder-picker">
-                        <input
-                          id={`feed-folder-picker-${feed.id}`}
-                          bind:value={feedFolderAddQuery}
-                          placeholder="Add to collection…"
-                          aria-label="Add this feed to a collection"
-                          aria-expanded={feedFolderPickerOpen}
-                          on:focus={() => (feedFolderPickerOpen = true)}
-                        />
-                        {#if feedFolderPickerOpen}
-                          <ul class="picker-results" role="listbox">
-                            {#each openFeedFolderOptions as folder}
-                              <li>
-                                <button
-                                  type="button"
-                                  disabled={managerBusy}
-                                  on:click={() => {
-                                    addFeedToFolder(feed, folder.id);
-                                    feedFolderAddQuery = '';
-                                  }}
-                                >
-                                  <span style:padding-left={`${folderDepth(folder.id) * 10}px`}
-                                    >{folder.name}</span
-                                  >
-                                  <span class="typeahead-action">Add</span>
-                                </button>
-                              </li>
-                            {:else}
-                              <li class="typeahead-empty">
-                                {feedFolderAddQuery.trim()
-                                  ? 'No matching collections'
-                                  : 'Already in every collection'}
-                              </li>
-                            {/each}
-                          </ul>
-                        {/if}
-                      </div>
-                    {:else}
-                      <p class="membership-empty">Create a collection to organize this feed.</p>
-                    {/if}
-                  </div>
-                  <div class="editor-danger-zone">
-                    <button type="button" class="danger-button" on:click={() => deleteFeed(feed)}
-                      >Unsubscribe and delete articles…</button
-                    >
-                  </div>
-                </div>
-              </div>
-            {/if}
           {:else}
             <p class="manager-empty">
               {librarySearching

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"voidrss/internal/config"
@@ -188,5 +189,55 @@ func TestVoidRSSArchiveRoundTrip(t *testing.T) {
 	if len(articles) != 1 || articles[0].Title != "Saved one" ||
 		articles[0].StarredAt == nil || articles[0].ContentHTML == "" {
 		t.Fatalf("archive did not restore the saved article: %#v", articles)
+	}
+}
+
+func TestCreateFeedValidatesBeforeSaving(t *testing.T) {
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/website" {
+			io.WriteString(w, `<link rel="alternate" type="application/rss+xml" href="/valid.xml">`)
+			return
+		}
+		if r.URL.Path == "/valid.xml" {
+			io.WriteString(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>News</title><link>https://example.com</link><description>News</description></channel></rss>`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer source.Close()
+	repository, err := store.Open(filepath.Join(t.TempDir(), "voidrss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	cfg := config.Config{AuthMode: "disabled", AllowPrivateURLs: true, FetchWorkers: 1, PerHostLimit: 1}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := New(cfg, repository, feed.NewFetcher(cfg, repository, logger), "test", logger)
+	for _, test := range []struct {
+		path          string
+		status, count int
+	}{
+		{"/invalid", http.StatusUnprocessableEntity, 0},
+		{"/valid.xml", http.StatusCreated, 1},
+		{"/valid.xml", http.StatusConflict, 1},
+		{"/website", http.StatusConflict, 1},
+	} {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/feeds", strings.NewReader(`{"url":"`+source.URL+test.path+`"}`))
+		request.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(response, request)
+		if response.Code != test.status {
+			t.Fatalf("%s returned %d: %s", test.path, response.Code, response.Body.String())
+		}
+		feeds, err := repository.Feeds(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(feeds) != test.count {
+			t.Fatalf("got %d saved feeds, want %d", len(feeds), test.count)
+		}
+		if test.status == http.StatusConflict && !strings.Contains(response.Body.String(), "existingFeed") {
+			t.Fatal("missing existing subscription")
+		}
 	}
 }

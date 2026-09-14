@@ -48,6 +48,17 @@ describe('API client', () => {
     );
   });
 
+  it('preserves the existing subscription when adding a duplicate', async () => {
+    const existingFeed = { id: 7, title: 'News', folderIds: [2] };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'You’re already subscribed to this feed.', existingFeed }
+    }), { status: 409 })));
+
+    await expect(api.createFeed({ url: 'https://example.com' })).rejects.toMatchObject({
+      message: 'You’re already subscribed to this feed.', existingFeed
+    });
+  });
+
   it('starts a scoped refresh operation', async () => {
     const operation = {
       id: 'refresh-one',

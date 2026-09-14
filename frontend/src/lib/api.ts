@@ -11,6 +11,15 @@ import type {
   WebFeedPreview
 } from './types';
 
+export class APIError extends Error {
+  constructor(
+    message: string,
+    public existingFeed?: Feed
+  ) {
+    super(message);
+  }
+}
+
 const apiRoot = '/api/v1';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -25,13 +34,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
+    let existingFeed: Feed | undefined;
     try {
       const body = await response.json();
       message = body.error?.message ?? message;
+      existingFeed = body.error?.existingFeed;
     } catch {
       // The generic status is still useful when a proxy returns HTML.
     }
-    throw new Error(message);
+    throw new APIError(message, existingFeed);
   }
   if (response.status === 204) {
     return undefined as T;
@@ -64,7 +75,10 @@ export const api = {
     folderIds?: number[];
     webFeed?: WebFeedDefinition;
   }) =>
-    request<Feed>('/feeds', { method: 'POST', body: JSON.stringify(payload) }),
+    request<Feed & { initialCount: number }>('/feeds', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
   previewWebFeed: (url: string, webFeed: WebFeedDefinition) =>
     request<WebFeedPreview>('/web-feeds/preview', {
       method: 'POST',
