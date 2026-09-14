@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
 
+  import { modalFocus, rememberModalTrigger } from './lib/modalFocus';
   import { api, APIError } from './lib/api';
   import {
     UNFOLDERED_ID,
@@ -145,6 +146,11 @@
   let tagFacetSort: 'alpha' | 'count' = 'alpha';
   let loadingTagFacets = false;
   let expandedFeedID = 0;
+  let feedSaveStatus = '';
+  let feedSaveError: { field: string; message: string } | null = null;
+  let unsubscribeFeed: Feed | null = null;
+  let unsubscribeAcknowledged = false;
+  let unsubscribeError = '';
   let feedManagerSearch = '';
   let feedManagerFilter: 'all'
     | 'enabled'
@@ -375,6 +381,18 @@
   }
 
   function closeTransientUI(): boolean {
+    if (unsubscribeFeed) {
+      if (!managerBusy) unsubscribeFeed = null;
+      return true;
+    }
+    if (moveDialog) {
+      if (!managerBusy) moveDialog = null;
+      return true;
+    }
+    if (addFeedOpen) {
+      if (!addBusy && !webPreviewBusy) addFeedOpen = false;
+      return true;
+    }
     if (navMenu) {
       navMenu = null;
       return true;
@@ -403,17 +421,8 @@
       filterPanelOpen = false;
       return true;
     }
-    if (addFeedOpen) {
-      if (addBusy || webPreviewBusy) return true;
-      addFeedOpen = false;
-      return true;
-    }
     if (moreOpen) {
       moreOpen = false;
-      return true;
-    }
-    if (moveDialog) {
-      moveDialog = null;
       return true;
     }
     return false;
@@ -809,6 +818,8 @@
 
   async function updateFeed(feed: Feed, patch: Partial<Feed>, options: { quiet?: boolean } = {}) {
     managerBusy = true;
+    const inEditor = expandedFeedID === feed.id;
+    if (inEditor) { feedSaveStatus = 'Saving…'; feedSaveError = null; }
     try {
       const hideChanged =
         patch.hideFromAll !== undefined && patch.hideFromAll !== feed.hideFromAll;
@@ -826,16 +837,39 @@
       if (hideChanged && scope.kind === 'all') {
         await loadArticles();
       }
-      if (!options.quiet) showToast('Feed updated');
+      if (inEditor) feedSaveStatus = 'Saved';
+      else if (!options.quiet) showToast('Feed updated');
+      return true;
     } catch (cause) {
-      showToast(message(cause));
+      if (inEditor) {
+        feedSaveStatus = '';
+        feedSaveError = { field: Object.keys(patch)[0], message: message(cause) };
+      } else showToast(message(cause));
+      return false;
     } finally {
       managerBusy = false;
     }
   }
 
-  async function deleteFeed(feed: Feed) {
-    if (!window.confirm(`Delete “${feed.title}” and all of its articles?`)) return;
+  function deleteFeed(feed: Feed) {
+    navMenu = null;
+    organizerMenu = null;
+    unsubscribeAcknowledged = false;
+    unsubscribeError = '';
+    unsubscribeFeed = feed;
+  }
+
+  async function pauseInstead() {
+    if (!unsubscribeFeed || managerBusy) return;
+    if (await updateFeed(unsubscribeFeed, { enabled: false }, { quiet: true })) {
+      unsubscribeFeed = null;
+      showToast('Feed paused. Your articles are kept.');
+    } else unsubscribeError = 'Couldn’t pause this feed. Try again.';
+  }
+
+  async function confirmUnsubscribe() {
+    if (!unsubscribeFeed || !unsubscribeAcknowledged || managerBusy) return;
+    const feed = unsubscribeFeed;
     managerBusy = true;
     try {
       await api.deleteFeed(feed.id);
@@ -847,9 +881,10 @@
         await loadArticles();
       }
       await loadBootstrap();
-      showToast('Feed deleted');
+      unsubscribeFeed = null;
+      showToast('Feed unsubscribed and articles deleted');
     } catch (cause) {
-      showToast(message(cause));
+      unsubscribeError = message(cause);
     } finally {
       managerBusy = false;
     }
@@ -938,6 +973,8 @@
   }
 
   function openFeedEditor(feedID: number, openFolderPicker = false) {
+    feedSaveStatus = '';
+    feedSaveError = null;
     expandedFeedID = feedID;
     void tick().then(() => {
       document.querySelector<HTMLButtonElement>('.feed-editor-header button')?.focus();
@@ -1032,6 +1069,8 @@
     feedManagerSort,
     feedManagerFolderID
   );
+  $: scopeFeed = scope.kind === 'feed' ? allFeeds.find((feed) => feed.id === scope.id) : null;
+  $: hasArticleFilters = !!search.trim() || !!labelFilter || tagFilters.length > 0 || status === 'read';
   $: expandedFeed = allFeeds.find((feed) => feed.id === expandedFeedID) ?? null;
   $: openFeedFolderOptions = expandedFeed
     ? listFeedFolderCandidates(allFolders, expandedFeed, feedFolderAddQuery)
@@ -2157,7 +2196,7 @@
       }
       return;
     }
-    if (expandedFeedID) return;
+    if (expandedFeedID || addFeedOpen || moveDialog || unsubscribeFeed) return;
     if (target.matches('input, textarea, select, button') || event.metaKey || event.ctrlKey) return;
     const index = selected ? articles.findIndex((article) => article.id === selected?.id) : -1;
     if (event.key === 'j' && articles.length) {
@@ -2270,6 +2309,7 @@
 </script>
 
 <svelte:window
+  on:click|capture={rememberModalTrigger}
   on:keydown={onKeydown}
   on:pointerdown={closePopoversOnOutsidePointer}
   on:pointermove={resizeLayout}
@@ -2750,11 +2790,6 @@
                   <button
                     type="button"
                     role="menuitem"
-                    on:click={() => editFeedFromSidebar(row.feed.id, false)}>Edit…</button
-                  >
-                  <button
-                    type="button"
-                    role="menuitem"
                     on:click={() => {
                       closeNavMenu();
                       void refreshScope({ feedId: row.feed.id });
@@ -2794,8 +2829,8 @@
                       if (feed) void updateFeed(feed, { enabled: !feed.enabled }, { quiet: true });
                     }}
                     >{(data?.feeds.find((item) => item.id === row.feed.id)?.enabled ?? true)
-                      ? 'Disable'
-                      : 'Enable'}</button
+                      ? 'Pause updates'
+                      : 'Resume updates'}</button
                   >
                   <button
                     type="button"
@@ -2814,6 +2849,12 @@
                       ? 'Show in All'
                       : 'Hide from All'}</button
                   >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => editFeedFromSidebar(row.feed.id, false)}>Feed settings…</button
+                  >
+                  <div role="separator" class="menu-separator"></div>
                   <button
                     type="button"
                     role="menuitem"
@@ -3118,10 +3159,22 @@
         {:else if articles.length === 0}
           <div class="empty-state">
             <span>○</span>
-            <h2>{search ? 'No matches' : 'You’re all caught up'}</h2>
-            <p>
-              {search ? 'Try a broader search.' : 'A quiet feed is a good feed.'}
-            </p>
+            {#if hasArticleFilters}
+              <h2>No articles match these filters</h2>
+              <p>Clear the filters to see all articles in this view.</p>
+              <button on:click={() => { clearTimeout(searchTimer); search = ''; labelFilter = 0; tagFilters = []; tagMode = 'any'; status = 'all'; savePersistedStatus(status); void loadArticles(); }}>Clear filters</button>
+            {:else if scopeFeed && !scopeFeed.lastSuccessAt}
+              <h2>No articles fetched yet</h2>
+              <p>{scopeFeed.lastError ? 'The last fetch failed. You can try again.' : 'Articles will appear after this feed is fetched.'}</p>
+              <button disabled={refreshOperation?.status === 'running'} on:click={() => scopeFeed && refreshScope({ feedId: scopeFeed.id })}>Fetch now</button>
+            {:else if status === 'unread'}
+              <h2>You’re all caught up</h2>
+              <p>No unread articles in this view.</p>
+              <button on:click={() => setStatus('all')}>View all articles</button>
+            {:else}
+              <h2>No articles yet</h2>
+              <p>{scope.kind === 'starred' ? 'Articles you star will appear here.' : 'New articles will appear here when they arrive.'}</p>
+            {/if}
           </div>
         {:else}
           {#each articles as article (article.id)}
@@ -3477,6 +3530,23 @@
   </main>
 </div>
 
+{#if unsubscribeFeed}
+  <dialog open class="modal-backdrop unsubscribe-backdrop" on:click|self={() => { if (!managerBusy) unsubscribeFeed = null; }}>
+    <form use:modalFocus class="modal" aria-label="Unsubscribe from feed" on:submit|preventDefault={confirmUnsubscribe}>
+      <header><h2>Unsubscribe?</h2><button type="button" aria-label="Close" disabled={managerBusy} on:click={() => unsubscribeFeed = null}>×</button></header>
+      <p>Unsubscribing from “{unsubscribeFeed.title}” permanently deletes all its articles, including starred and labelled articles.</p>
+      <p>Pause updates instead to keep your reading history and saved articles.</p>
+      <label class="unsubscribe-confirm"><input type="checkbox" bind:checked={unsubscribeAcknowledged} disabled={managerBusy} />I understand that all articles from this feed will be deleted.</label>
+      {#if unsubscribeError}<p class="field-save-error" role="alert">{unsubscribeError}</p>{/if}
+      <footer>
+        <button type="button" disabled={managerBusy} on:click={() => unsubscribeFeed = null}>Cancel</button>
+        {#if unsubscribeFeed.enabled}<button type="button" disabled={managerBusy} on:click={pauseInstead}>Pause instead</button>{/if}
+        <button class="danger-button" disabled={managerBusy || !unsubscribeAcknowledged}>{managerBusy ? 'Working…' : 'Unsubscribe and delete'}</button>
+      </footer>
+    </form>
+  </dialog>
+{/if}
+
 {#if expandedFeed}
   {@const feed = expandedFeed}
   <div
@@ -3485,6 +3555,7 @@
     on:click|self={closeFeedEditor}
   >
     <div
+      use:modalFocus
       class="manage-editor feed-editor"
       role="dialog"
       aria-modal="true"
@@ -3492,7 +3563,7 @@
     >
       <header class="feed-editor-header">
         <div>
-          <small>Feed settings</small>
+          <small>Feed settings <span class="feed-save-status" role="status">{feedSaveStatus || 'Changes save automatically'}</span></small>
           <h3>{feed.title}</h3>
         </div>
         <button type="button" aria-label="Close feed editor" on:click={closeFeedEditor}
@@ -3517,6 +3588,7 @@
       <label
         >Title
         <input
+          disabled={managerBusy}
           value={feed.title}
           on:change={(event) =>
             updateFeed(feed, {
@@ -3524,6 +3596,7 @@
             })}
         />
       </label>
+      {#if feedSaveError?.field === 'title'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
       <label class="checkbox-row">
         <input
           type="checkbox"
@@ -3538,6 +3611,7 @@
         />
         Hide from All articles
       </label>
+      {#if feedSaveError?.field === 'hideFromAll'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
       <small class="field-hint"
         >Still available from this feed or its collections; excluded from the main
         stream and its unread count.</small
@@ -3545,6 +3619,7 @@
       <label
         >Reader extraction
         <select
+          disabled={managerBusy}
           value={feed.extractionMode}
           on:change={(event) =>
             updateFeed(feed, {
@@ -3558,6 +3633,14 @@
           <option value="never">Never</option>
         </select>
       </label>
+      {#if feedSaveError?.field === 'extractionMode'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
+      <label class="checkbox-row">
+        <input type="checkbox" checked={!feed.enabled} disabled={managerBusy}
+          on:change={(event) => updateFeed(feed, { enabled: !event.currentTarget.checked })} />
+        Pause updates
+      </label>
+      <small class="field-hint">Keep all articles and stop checking for new ones.</small>
+      {#if feedSaveError?.field === 'enabled'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
       {#if feed.webFeed}
         <div class="web-feed-editor">
           <div>
@@ -3600,6 +3683,7 @@
             Thumbnail
             <input bind:value={feed.webFeed.thumbnailSelector} />
           </label>
+          {#if feedSaveError?.field === 'webFeed'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
           <div class="web-feed-editor-actions">
             <button
               type="button"
@@ -3684,9 +3768,10 @@
           <p class="membership-empty">Create a collection to organize this feed.</p>
         {/if}
       </div>
+      {#if feedSaveError?.field === 'folderIds'}<p class="field-save-error" role="alert">{feedSaveError.message}</p>{/if}
       <div class="editor-danger-zone">
         <button type="button" class="danger-button" on:click={() => deleteFeed(feed)}
-          >Unsubscribe and delete articles…</button
+          >Unsubscribe…</button
         >
       </div>
     </div>
@@ -3701,7 +3786,7 @@
       if (!addBusy && !webPreviewBusy) addFeedOpen = false;
     }}
   >
-    <form class:modal-wide={addMode === 'web'} class="modal" on:submit|preventDefault={addFeed}>
+    <form use:modalFocus aria-label="Add a feed" class:modal-wide={addMode === 'web'} class="modal" on:submit|preventDefault={addFeed}>
       <header>
         <h2>Add a feed</h2>
         <button
@@ -4447,7 +4532,7 @@
                 class="status-toggle"
                 class:is-off={!feed.enabled}
                 disabled={managerBusy}
-                title={feed.enabled ? 'Disable feed' : 'Enable feed'}
+                title={feed.enabled ? 'Pause updates' : 'Resume updates'}
                 aria-pressed={feed.enabled}
                 on:click|stopPropagation={() =>
                   updateFeed(feed, { enabled: !feed.enabled }, { quiet: true })}
@@ -4476,9 +4561,6 @@
                       void chooseScope({ kind: 'feed', id: feed.id, title: feed.title });
                     }}>View articles</button
                   >
-                  <button type="button" role="menuitem" on:click={() => openFeedEditor(feed.id)}
-                    >Edit feed…</button
-                  >
                   <button
                     type="button"
                     role="menuitem"
@@ -4494,22 +4576,6 @@
                       organizerMenu = null;
                       void markArticlesRead({ feedId: feed.id });
                     }}>Mark all read</button
-                  >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    on:click={() => {
-                      organizerMenu = null;
-                      void updateFeed(feed, { enabled: !feed.enabled }, { quiet: true });
-                    }}>{feed.enabled ? 'Disable' : 'Enable'}</button
-                  >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    on:click={() => {
-                      organizerMenu = null;
-                      void updateFeed(feed, { hideFromAll: !feed.hideFromAll }, { quiet: true });
-                    }}>{feed.hideFromAll ? 'Show in All' : 'Hide from All'}</button
                   >
                   {#if !librarySearching && feedManagerFolderID !== 0}
                     <button
@@ -4533,6 +4599,26 @@
                       }}>Remove from this collection</button
                     >
                   {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void updateFeed(feed, { enabled: !feed.enabled }, { quiet: true });
+                    }}>{feed.enabled ? 'Pause updates' : 'Resume updates'}</button
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    on:click={() => {
+                      organizerMenu = null;
+                      void updateFeed(feed, { hideFromAll: !feed.hideFromAll }, { quiet: true });
+                    }}>{feed.hideFromAll ? 'Show in All' : 'Hide from All'}</button
+                  >
+                  <button type="button" role="menuitem" on:click={() => openFeedEditor(feed.id)}
+                    >Feed settings…</button
+                  >
+                  <div role="separator" class="menu-separator"></div>
                   <button
                     type="button"
                     role="menuitem"
@@ -4973,15 +5059,15 @@
   <dialog
     open
     class="modal-backdrop organizer-move-backdrop"
-    on:click|self={() => (moveDialog = null)}
+    on:click|self={() => { if (!managerBusy) moveDialog = null; }}
   >
-    <form class="modal organizer-move-modal" on:submit|preventDefault={applyMove}>
+    <form use:modalFocus aria-label="Organize feed or collection" class="modal organizer-move-modal" on:submit|preventDefault={applyMove}>
       <header>
         <div>
           <small>{moveDialog.kind === 'folder' ? 'Move collection' : 'Organize feed'}</small>
           <h2>{movingFolder?.name ?? movingFeed?.title ?? 'Move'}</h2>
         </div>
-        <button type="button" aria-label="Close" on:click={() => (moveDialog = null)}>×</button>
+        <button type="button" aria-label="Close" disabled={managerBusy} on:click={() => (moveDialog = null)}>×</button>
       </header>
       <label>
         Destination
@@ -5007,7 +5093,7 @@
         <p class="modal-note">Nested collections and feed memberships move with this collection.</p>
       {/if}
       <footer>
-        <button type="button" on:click={() => (moveDialog = null)}>Cancel</button>
+        <button type="button" disabled={managerBusy} on:click={() => (moveDialog = null)}>Cancel</button>
         <button
           class="primary"
           disabled={managerBusy ||
